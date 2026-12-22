@@ -5,18 +5,16 @@
 # Usage: sh scripts/apply-engine-patch.sh
 # 1. font-fallback.patch: Android system font fallbacks for non-embedded fonts.
 # 2. segments-progress.patch: 2-point segment stroke fast path and page load progress callback.
-# 3. ps-nested-ifelse.patch: nested PostScript if/ifelse procedures terminate (upstream issue #15).
-# 4. armv7-neon.patch: rasterizer SIMD kernels (blend4, opaque blends, prefix16) on ARMv7 NEON.
-# 5. jpx-android-threads.patch: two OpenJPEG workers per image on 4+ core Android devices.
-# 6. contents-parallel-inflate.patch: inflate 4 MiB+ content streams on up to 3 workers.
-# 7. cancel-opposite-edges.patch: cancel bit-identical opposite edges in dense fills.
+# 3. armv7-neon.patch: rasterizer SIMD kernels (blend4, opaque blends, prefix16) on ARMv7 NEON.
+# 4. jpx-android-threads.patch: two OpenJPEG workers per image on 4+ core Android devices.
+# 5. contents-parallel-inflate.patch: inflate 4 MiB+ content streams on up to 3 workers.
+# 6. cancel-opposite-edges.patch: cancel bit-identical opposite edges in dense fills.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 sub="$root/external/laminapdf"
 patches="$root/patches/laminapdf-engine-font-fallback.patch \
 $root/patches/laminapdf-engine-segments-progress.patch \
-$root/patches/laminapdf-engine-ps-nested-ifelse.patch \
 $root/patches/laminapdf-engine-armv7-neon.patch \
 $root/patches/laminapdf-engine-jpx-android-threads.patch \
 $root/patches/laminapdf-engine-contents-parallel-inflate.patch \

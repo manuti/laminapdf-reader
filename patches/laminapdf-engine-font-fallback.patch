@@ -1,8 +1,8 @@
 diff --git a/core/font/font.cpp b/core/font/font.cpp
-index 7a2c664..fd9b21d 100644
+index e8d609e..fe82c97 100644
 --- a/core/font/font.cpp
 +++ b/core/font/font.cpp
-@@ -485,12 +485,39 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
+@@ -490,12 +490,39 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
             (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
  }
  
@@ -45,10 +45,10 @@ index 7a2c664..fd9b21d 100644
      return buf;
  }
 diff --git a/core/font/font.h b/core/font/font.h
-index ab0d8c8..9fc5bf3 100644
+index b4d24ac..2779fd3 100644
 --- a/core/font/font.h
 +++ b/core/font/font.h
-@@ -93,7 +93,8 @@ public:
+@@ -97,7 +97,8 @@ public:
  // One per document. Thread-safe.
  class FontStore {
  public:
@@ -59,10 +59,10 @@ index ab0d8c8..9fc5bf3 100644
      ~FontStore();
      // The font of a font dictionary; whoever holds it keeps it in memory.
 diff --git a/include/laminapdf/laminapdf.h b/include/laminapdf/laminapdf.h
-index 509ab1d..037999e 100644
+index 66b3d2b..6ce7dd7 100644
 --- a/include/laminapdf/laminapdf.h
 +++ b/include/laminapdf/laminapdf.h
-@@ -75,7 +75,8 @@ typedef struct lp_context lp_context;
+@@ -76,7 +76,8 @@ typedef struct lp_context lp_context;
  typedef struct lp_context_options {
      uint32_t size;
      int threads;          /* default threads per call; 0 = number of cores                                */
@@ -72,7 +72,7 @@ index 509ab1d..037999e 100644
      size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
      const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
                            /* missing; NULL = none. Best in a folder the system may clear and does not back up */
-@@ -786,10 +787,10 @@ typedef struct lp_font {
+@@ -913,10 +914,10 @@ typedef struct lp_font {
      lp_font_type type;
      int composite;            /* a Type0 font                                                                */
      int embedded;             /* the font program is in the file; always for Type3 fonts                     */

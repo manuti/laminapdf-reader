@@ -21,9 +21,11 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
+diff --git a/core/raster/raster.cpp b/core/raster/raster.cpp
+index 2999e2c..c662355 100644
 --- a/core/raster/raster.cpp
 +++ b/core/raster/raster.cpp
-@@ -137,6 +137,44 @@
+@@ -137,6 +137,44 @@ constexpr float kMinCov = 1.f / 256.f;  // coverage below this paints nothing
  // ---- SIMD kernels ------------------------------------------------------------------------------
  // Each kernel produces exactly what the scalar code produces (same float operations, same integer
  // rounding); the scalar path stays as the reference and is selected with RasterOptions::simd = false.
@@ -68,7 +70,7 @@
  namespace simd {
  
  #if defined(__aarch64__) || defined(__ARM_NEON)
-@@ -890,19 +928,81 @@
+@@ -890,19 +928,81 @@ private:
          }
      }
  
@@ -153,7 +155,7 @@
  
      void quadSeg(Pt a, Pt b, float hw) {
 diff --git a/tests/test_render.cpp b/tests/test_render.cpp
-index e70bf55..0e03116 100644
+index fceba88..8ffe53b 100644
 --- a/tests/test_render.cpp
 +++ b/tests/test_render.cpp
 @@ -439,6 +439,36 @@ TEST_CASE("render: hostile content streams") {

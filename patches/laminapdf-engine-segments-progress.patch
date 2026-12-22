@@ -1,7 +1,22 @@
+diff --git a/capi/laminapdf.cpp b/capi/laminapdf.cpp
+index 5acac03..d05dcad 100644
+--- a/capi/laminapdf.cpp
++++ b/capi/laminapdf.cpp
+@@ -910,6 +910,8 @@ lp_status lp_page_load(lp_document* d, int index, const lp_load_options* o, lp_p
+         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
+         io.intent = pg->intent;
+         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
++        io.progress = o ? o->progress : nullptr;
++        io.progressUser = o ? o->progress_user : nullptr;
+         if (!o || o->text) {
+             pg->sink = std::make_unique<TextSink>();
+             io.text = pg->sink.get();
+diff --git a/core/content/interpreter.cpp b/core/content/interpreter.cpp
+index cb9d486..9fa4826 100644
 --- a/core/content/interpreter.cpp
 +++ b/core/content/interpreter.cpp
-@@ -57,7 +57,9 @@
- #endif
+@@ -52,7 +52,9 @@ public:
+     static constexpr size_t kPipeMin = kContentPipeMin;  // compressed size from which a stream is piped
  
      template <class V>
 -    ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
@@ -11,7 +26,7 @@
          if (arr)
              for (const Obj& o : *arr) items_.push_back(&o);
          join_ = items_.size() > 1;
-@@ -89,15 +91,19 @@
+@@ -84,15 +86,19 @@ public:
              std::vector<uint8_t> b;
              b.swap(spare_);
              b.clear();
@@ -31,7 +46,7 @@
              }
              ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
              keep_.push_back(std::move(b));
-@@ -121,6 +127,7 @@
+@@ -116,6 +122,7 @@ public:
          b.assign(from, end);
          const size_t at = size_t(p - from);
          fill(b, at + want);
@@ -39,7 +54,7 @@
          if (!pending) {  // nothing points into the old windows any more
              spare_.swap(keep_.back());
              keep_.clear();
-@@ -136,6 +143,13 @@
+@@ -131,6 +138,13 @@ public:
      bool damaged = false;  // a stream's data is damaged
  
  private:
@@ -53,7 +68,7 @@
      // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
      // separating space).
      void fill(std::vector<uint8_t>& b, size_t want) {
-@@ -147,6 +161,8 @@
+@@ -142,6 +156,8 @@ private:
                      missing = true;
                      continue;
                  }
@@ -62,7 +77,7 @@
                  if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
                  const size_t at = b.size();
                  bool dmg = false;
-@@ -160,6 +176,7 @@
+@@ -155,6 +171,7 @@ private:
                  }
                  b.push_back('\n');
                  bytes += b.size() - at;
@@ -70,7 +85,7 @@
                  continue;
              }
              const size_t at = b.size();
-@@ -171,6 +188,7 @@
+@@ -166,6 +183,7 @@ private:
                  pipeEnd_ = true;
                  b.push_back('\n');
                  bytes += 1;
@@ -78,7 +93,7 @@
              }
          }
      }
-@@ -181,6 +199,8 @@
+@@ -176,6 +194,8 @@ private:
  
      Document& doc_;
      const Stream* single_;
@@ -87,8 +102,8 @@
      std::vector<const Obj*> items_;
      size_t i_ = 0;
      std::vector<std::vector<uint8_t>> keep_;
-@@ -350,7 +370,8 @@
-             return;
+@@ -410,7 +430,8 @@ private:
+             }
          }
          // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
 -        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
@@ -97,7 +112,7 @@
          const uint8_t* p = nullptr;
          size_t n = 0;
          if (chain.next(p, n, false)) {
-@@ -591,14 +612,98 @@
+@@ -653,14 +674,98 @@ private:
          c.pts.push_back(float(m.b * x + m.d * y + m.f));
      }
  
@@ -196,7 +211,7 @@
          uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
          dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
          dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
-@@ -652,6 +757,7 @@
+@@ -714,6 +819,7 @@ private:
      }
  
      void popClips(Ctx& c, int toDepth) {
@@ -204,7 +219,7 @@
          DL& dl = out_.dls[c.dl];
          while (c.gs.clipDepth > toDepth) {
              Cmd cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {32767, 32767, -32768, -32768}};
-@@ -739,6 +845,7 @@
+@@ -801,6 +907,7 @@ private:
  
      // Interprets the cells of the tiling patterns met so far, and of those they use in turn.
      void drainTiles() {
@@ -212,7 +227,7 @@
          for (size_t i = 0; i < pendingTiles_.size(); ++i) {
              PendingTile t = std::move(pendingTiles_[i]);
              std::vector<uint64_t> forms = std::move(activeForms_);
-@@ -1652,6 +1759,7 @@
+@@ -1716,6 +1823,7 @@ private:
      }
  
      void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
@@ -220,7 +235,7 @@
          Parser ps{p, end, &tmp_};
          const uint8_t* dictBeg = p;
          const uint8_t* dictEnd = p;
-@@ -2028,6 +2136,7 @@
+@@ -2093,6 +2201,7 @@ private:
                  uint32_t k = 0;
                  for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
                  if (k == K("BI")) {
@@ -228,7 +243,16 @@
                      // the whole inline image (up to EI) must be in the window
                      while (kWindow && win && !hasEI(p, end)) {
                          const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
-@@ -2103,6 +2212,7 @@
+@@ -2136,7 +2245,7 @@ private:
+     // Page contents read by ParallelLexer: its workers' groups are run where their reading agrees with the
+     // interpreter's; elsewhere the interpreter reads the bytes itself (lex) until they agree again.
+     void runParallel(std::vector<const Stream*> streams, const Dict* res, const GState& g0) {
+-        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk);
++        ParallelLexer pl(doc_, std::move(streams), g_parLexChunk, opt_.progress, opt_.progressUser);
+         ParWindow win(pl);
+         Ctx c;
+         c.uncolored = false;
+@@ -2302,6 +2411,7 @@ private:
                  end = np + nn;
              }
          }
@@ -236,7 +260,7 @@
          if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
          // unwind
          while (!c.stack.empty()) {
-@@ -2117,6 +2227,8 @@
+@@ -2316,6 +2426,8 @@ private:
      // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
      LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
          out_.st.ops++;
@@ -245,9 +269,11 @@
          GState& g = c.gs;
          if (c.uncolored)
              switch (k) {
+diff --git a/core/content/interpreter.h b/core/content/interpreter.h
+index e217290..103e3bf 100644
 --- a/core/content/interpreter.h
 +++ b/core/content/interpreter.h
-@@ -29,6 +29,10 @@
+@@ -29,6 +29,10 @@ struct InterpOptions {
      // Checked between operators: once set, interpretation stops and interpretPage returns false.
      const std::atomic<bool>* cancel = nullptr;
      TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
@@ -258,9 +284,85 @@
  };
  
  // Returns false when opt.cancel stopped it (the display list is then incomplete).
+diff --git a/core/content/parlex.cpp b/core/content/parlex.cpp
+index 1c7b2ae..fc7cb8f 100644
+--- a/core/content/parlex.cpp
++++ b/core/content/parlex.cpp
+@@ -29,9 +29,13 @@ bool ParallelLexer::wanted(uint64_t compressedSize, int mode) {
+     return compressedSize >= (uint64_t(4) << 20) && std::thread::hardware_concurrency() >= 4;
+ }
+ 
+-ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize)
+-    : doc_(doc), streams_(std::move(streams)), chunkSize_(chunkSize ? chunkSize : kChunk),
+-      overlap_(std::min(kOverlap, chunkSize_)) {
++ParallelLexer::ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize,
++                             void (*progress)(void*, int64_t, int64_t), void* progressUser)
++    : progress_(progress), progressUser_(progressUser), doc_(doc), streams_(std::move(streams)),
++      chunkSize_(chunkSize ? chunkSize : kChunk), overlap_(std::min(kOverlap, chunkSize_)) {
++    for (const Stream* s : streams_)
++        if (s) progressTotal_ += int64_t(s->len);
++    if (progress_) progress_(progressUser_, 0, progressTotal_);
+     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+     const int n = int(std::clamp<unsigned>(hw > 2 ? hw - 2 : 1, 2, 6));  // the interpreter and the decoder go on
+     ahead_ = size_t(n) + 2;  // what the workers need to keep ahead of the interpreter: each chunk holds its tokens
+@@ -59,6 +63,10 @@ void ParallelLexer::produce() {
+     size_t off = 0;
+     uint64_t pos = 0;
+     const size_t sealAt = chunkSize_ + overlap_;
++    int64_t doneBase = 0;  // compressed bytes of the streams already decoded
++    auto report = [&](int64_t done) {
++        if (progress_) progress_(progressUser_, std::min(done, progressTotal_), progressTotal_);
++    };
+     auto seal = [&](bool last) {
+         auto c = std::make_unique<Chunk>();
+         c->start = pos;
+@@ -112,6 +120,7 @@ void ParallelLexer::produce() {
+                 pend.resize(at + got);
+                 bytes += got;
+                 took();
++                report(doneBase + int64_t(std::min(pipe->consumed(), s->len)));
+                 while (pend.size() - off >= sealAt)
+                     if (!seal(false)) return;
+                 t0 = std::chrono::steady_clock::now();
+@@ -124,6 +133,8 @@ void ParallelLexer::produce() {
+             pend.insert(pend.end(), scratch.begin(), scratch.end());
+             bytes += scratch.size();
+         }
++        doneBase += int64_t(s->len);
++        report(doneBase);
+         pend.push_back('\n');  // streams are separated as if by white space
+         bytes += 1;
+         took();
+diff --git a/core/content/parlex.h b/core/content/parlex.h
+index ca5ae3b..2061fd7 100644
+--- a/core/content/parlex.h
++++ b/core/content/parlex.h
+@@ -76,7 +76,8 @@ public:
+     // 2 never).
+     static bool wanted(uint64_t compressedSize, int mode);
+ 
+-    ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize = 0);
++    ParallelLexer(Document& doc, std::vector<const Stream*> streams, size_t chunkSize = 0,
++                  void (*progress)(void*, int64_t, int64_t) = nullptr, void* progressUser = nullptr);
+     ~ParallelLexer();
+     ParallelLexer(const ParallelLexer&) = delete;
+     ParallelLexer& operator=(const ParallelLexer&) = delete;
+@@ -101,6 +102,10 @@ public:
+ 
+     double ms = 0;            // decoding time
+     uint64_t bytes = 0;
++    // Progress of the streams' decoding: compressed bytes of completed streams plus what the current one read.
++    void (*progress_)(void*, int64_t, int64_t) = nullptr;
++    void* progressUser_ = nullptr;
++    int64_t progressTotal_ = 0;
+     bool missing = false, damaged = false;
+ 
+     static constexpr size_t kChunk = size_t(1) << 20;
+diff --git a/core/displaylist/display_list.h b/core/displaylist/display_list.h
+index ca5bb7f..aa7966a 100644
 --- a/core/displaylist/display_list.h
 +++ b/core/displaylist/display_list.h
-@@ -37,7 +37,7 @@
+@@ -37,7 +37,7 @@ struct Mat {
  
  enum class Verb : uint8_t { Move, Line, Cubic, Close };
  
@@ -269,7 +371,7 @@
  
  enum : uint8_t {
      kFill = 1,
-@@ -185,8 +185,10 @@
+@@ -185,8 +185,10 @@ struct Cmd {
      uint8_t flags;
      uint16_t ocg;     // optional content group index (0 = none)
      uint32_t paint;   // index into paints
@@ -282,7 +384,7 @@
      uint32_t c;       // Path/Clip: first point   | Glyphs: first float of the run in DL::glyphPos (see there)
      int16_t bb[4];    // bbox x0, y0, x1, y1 in the DL's box frame, rounded outwards (DL::box / DL::setBox)
  };
-@@ -210,6 +212,7 @@
+@@ -210,6 +212,7 @@ struct DL {
      Vec<uint8_t> verbs;
      Vec<float> pts;  // x,y pairs
      Vec<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
@@ -290,7 +392,7 @@
      float gq = 0;               // compact quantum (DL units); 0 = raw encoding
      bool gExactF = false;       // all coordinates < 2^24 quanta: float math is exact
      int32_t gox = 0, goy = 0;   // compact origin of the DL, in quanta
-@@ -253,8 +256,8 @@
+@@ -253,8 +256,8 @@ struct DL {
      Vec<Mat> mats;
      // Memory in use: the vectors take system pages, where capacity beyond the size is never touched.
      size_t bytes() const {
@@ -301,9 +403,11 @@
      }
  };
  
+diff --git a/core/raster/raster.cpp b/core/raster/raster.cpp
+index 25fefe9..ce9a8cd 100644
 --- a/core/raster/raster.cpp
 +++ b/core/raster/raster.cpp
-@@ -488,7 +488,7 @@
+@@ -488,7 +488,7 @@ private:
      // ---- command dispatch -------------------------------------------------------------------
      void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
          if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
@@ -312,7 +416,7 @@
              mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
              updateSimple();
          }
-@@ -503,6 +503,16 @@
+@@ -503,6 +503,16 @@ private:
                  path(d, c, M, sc);
                  break;
              }
@@ -329,7 +433,7 @@
              case Op::ClipPush: pushClip(d, c, M); break;
              case Op::ClipPop:
                  if (clips_.size() > 1) clips_.pop_back();
-@@ -1170,6 +1180,65 @@
+@@ -1170,6 +1180,65 @@ private:
          }
      }
  
@@ -395,7 +499,7 @@
      // Strokes thinner than a pixel are drawn one pixel wide and opaque, as other viewers do, so that fine lines
      // of drawings stay visible. When a path packs its lines closer than about a pixel, that would cover its
      // whole area with the line colour and hide everything below; there the opacity falls back towards the
-@@ -2153,7 +2222,7 @@
+@@ -2153,7 +2222,7 @@ private:
                      if (c.b < pd_.dls.size() && std::find(dls.begin(), dls.end(), c.b) == dls.end()) dls.push_back(c.b);
                      continue;
                  }
@@ -404,7 +508,7 @@
                  if (c.paint >= (*paints_).size()) continue;
                  const Paint& p = (*paints_)[c.paint];
                  for (uint16_t r : {p.fillShade, p.strokeShade})
-@@ -2206,7 +2275,7 @@
+@@ -2206,7 +2275,7 @@ private:
          int mode = -2;  // nothing painted yet
          for (const Cmd& c : pd_.dls[dl].cmds) {
              int m;
@@ -413,7 +517,7 @@
                  m = c.paint < (*paints_).size() ? int((*paints_)[c.paint].blend) : int(kBlendNormal);
              } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
                  const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
-@@ -2700,8 +2769,8 @@
+@@ -2700,8 +2769,8 @@ private:
          bool r = false;
          if (depth < 16)
              for (const Cmd& c : pd_.dls[dl].cmds) {
@@ -424,7 +528,7 @@
                  if (c.op == Op::Instance) {
                      if ((c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() && (*groups_)[c.paint - 1].blend != kBlendNormal) { r = true; break; }
                      if (blendInside(c.b, depth + 1)) { r = true; break; }
-@@ -3056,10 +3125,14 @@
+@@ -3056,10 +3125,14 @@ void buildIndex(const PageDL& pd, PageIndex& ix) {
              if (!open.empty()) { ix.popOf[open.back()] = i; open.pop_back(); }
              continue;
          }
@@ -441,7 +545,7 @@
          int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
          int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
          if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
-@@ -3199,12 +3272,15 @@
+@@ -3199,12 +3272,15 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
              for (auto& b : bins) b.push_back(i);
              continue;
          }
@@ -459,21 +563,11 @@
              DevBox bx = xfBox(vp.m, d.box(c));
              if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
              if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
---- a/core/syntax/filters.h
-+++ b/core/syntax/filters.h
-@@ -40,7 +40,8 @@
- // whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
- // Returns the number of bytes delivered.
- size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
--                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
-+                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
-+                   const std::function<void(size_t)>& consumed = nullptr);
- // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
- // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
- // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
+diff --git a/core/syntax/filters.cpp b/core/syntax/filters.cpp
+index 34a14b0..0a48253 100644
 --- a/core/syntax/filters.cpp
 +++ b/core/syntax/filters.cpp
-@@ -337,10 +337,12 @@
+@@ -355,10 +355,12 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
  }
  
  size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
@@ -487,7 +581,7 @@
      z_stream zs{};
      if (inflateStart(zs, in, n) != Z_OK) return 0;
      for (;;) {
-@@ -354,6 +356,7 @@
+@@ -372,6 +374,7 @@ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
          zs.next_out = buf.data() + have;
          zs.avail_out = uInt(piece - have);
          const int ret = inflate(&zs, Z_NO_FLUSH);
@@ -495,6 +589,22 @@
          have = piece - zs.avail_out;
          const bool done = ret == Z_STREAM_END || (ret != Z_OK && ret != Z_BUF_ERROR) ||
                            (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);
+diff --git a/core/syntax/filters.h b/core/syntax/filters.h
+index 4fa7426..c97d4d1 100644
+--- a/core/syntax/filters.h
++++ b/core/syntax/filters.h
+@@ -45,7 +45,8 @@ size_t flateRows(const uint8_t* in, size_t n, size_t rowBytes, const PredictorPa
+ // whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
+ // Returns the number of bytes delivered.
+ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
+-                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
++                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
++                   const std::function<void(size_t)>& consumed = nullptr);
+ // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
+ // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
+ // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
+diff --git a/core/syntax/inflate_pipe.h b/core/syntax/inflate_pipe.h
+index afd85cf..37da3cf 100644
 --- a/core/syntax/inflate_pipe.h
 +++ b/core/syntax/inflate_pipe.h
 @@ -2,6 +2,7 @@
@@ -505,7 +615,7 @@
  #include <condition_variable>
  #include <cstdint>
  #include <cstring>
-@@ -28,9 +29,11 @@
+@@ -28,9 +29,11 @@ public:
                  const ByteSource* source = nullptr)
          : own_(std::move(own)) {
          if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
@@ -518,7 +628,7 @@
                  if (!source || k <= released) return;
                  source->release(data + released, k - released);
                  released = k;
-@@ -44,9 +47,10 @@
+@@ -44,9 +47,10 @@ public:
                  return true;
              };
              if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
@@ -532,7 +642,7 @@
              std::lock_guard<std::mutex> lk(mu_);
              done_ = true;
              cv_.notify_all();
-@@ -62,6 +66,9 @@
+@@ -62,6 +66,9 @@ public:
      }
      InflatePipe(const InflatePipe&) = delete;
      InflatePipe& operator=(const InflatePipe&) = delete;
@@ -542,7 +652,7 @@
      // Up to 'cap' bytes; 0 at the end of the stream.
      size_t read(uint8_t* out, size_t cap) {
          size_t got = 0;
-@@ -93,6 +100,8 @@
+@@ -93,6 +100,8 @@ public:
  
  private:
      std::vector<uint8_t> own_;
@@ -551,20 +661,11 @@
      std::mutex mu_;
      std::condition_variable cv_;
      std::deque<std::vector<uint8_t>> ready_;
---- a/capi/laminapdf.cpp
-+++ b/capi/laminapdf.cpp
-@@ -862,6 +862,8 @@
-         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
-         io.intent = pg->intent;
-         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
-+        io.progress = o ? o->progress : nullptr;
-+        io.progressUser = o ? o->progress_user : nullptr;
-         if (!o || o->text) {
-             pg->sink = std::make_unique<TextSink>();
-             io.text = pg->sink.get();
+diff --git a/include/laminapdf/laminapdf.h b/include/laminapdf/laminapdf.h
+index 6ce7dd7..709db28 100644
 --- a/include/laminapdf/laminapdf.h
 +++ b/include/laminapdf/laminapdf.h
-@@ -275,6 +275,10 @@
+@@ -294,6 +294,10 @@ typedef struct lp_load_options {
      int text;          /* collect the page's text for lp_page_text; default 1                              */
      int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
                         /* lp_render_params.layers, of the page's text and of its images                   */
