@@ -160,6 +160,11 @@ lpr_status lpr_core_create_with(const lpr_core_options* options, lpr_core** out)
         o.disk_cache_limit = options->cache_limit;
     }
     if (options && options->font_dir && *options->font_dir) o.font_dir = options->font_dir;
+#ifdef __ANDROID__
+    // Substitutes for fonts that are not embedded: the engine tries Liberation names, then this
+    // directory's system fonts (Roboto, NotoSerif, DroidSansMono).
+    else o.font_dir = "/system/fonts";
+#endif
     lp_status s = lp_context_create(&o, &core->engine);
     if (s != LP_OK) {
         delete core;

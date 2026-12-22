@@ -14,6 +14,23 @@ plugins {
     alias(libs.plugins.compose)
 }
 
+// Hash of the pinned engine sources (with local patches applied): part of the disk tile cache key, so a
+// build with a different rasterizer never reads tiles left by an earlier one.
+val engineRoot = rootProject.projectDir.parentFile.resolve("external/laminapdf")
+val engineDigest = MessageDigest.getInstance("SHA-256").also { md ->
+    val files = listOf("core", "capi", "include").flatMap { dir ->
+        engineRoot.resolve(dir).walkTopDown()
+            .filter { it.isFile && it.extension in setOf("c", "cc", "cpp", "h", "in") }
+            .toList()
+    }.plus(engineRoot.resolve("CMakeLists.txt")).sortedBy { it.relativeTo(engineRoot).path }
+    for (file in files) {
+        md.update(file.relativeTo(engineRoot).path.toByteArray())
+        md.update(0)
+        md.update(file.readBytes())
+    }
+}
+val engineHash = engineDigest.digest().take(8).joinToString("") { "%02x".format(it) }
+
 android {
     namespace = "com.laminapdf.reader"
     compileSdk {
@@ -24,11 +41,19 @@ android {
     defaultConfig {
         // The store identity; the code keeps its own package name (namespace).
         applicationId = "com.securecmd.laminapdf.reader"
-        minSdk = 28
+        minSdk = 27
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
-        ndk { abiFilters += listOf("arm64-v8a") }
+        buildConfigField("String", "ENGINE_HASH", "\"$engineHash\"")
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+        externalNativeBuild {
+            cmake {
+                // armeabi-v7a (SHIELD's Tegra K1): compile with NEON (-mfpu=neon) so libjpeg-turbo and
+                // OpenJPEG use their 32-bit NEON kernels too. arm64-v8a is unaffected (NEON is mandatory).
+                arguments += "-DANDROID_ARM_NEON=ON"
+            }
+        }
     }
 
     // Release signing: the upload key and its passwords live outside the repository, in a properties file named by

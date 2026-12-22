@@ -8,7 +8,7 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 -->
 <resources>
-    <string name="app_name">LaminaPDF Reader</string>
+    <string name="app_name">Laminapdf-reader</string>
     <string name="open_file">Open file</string>
     <string name="home_hint">Open a PDF to start reading.</string>
     <string name="recent">Recent</string>
