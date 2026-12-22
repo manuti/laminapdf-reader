@@ -1,0 +1,343 @@
+diff --git a/core/font/font.cpp b/core/font/font.cpp
+index fd9b21d..c042cc8 100644
+--- a/core/font/font.cpp
++++ b/core/font/font.cpp
+@@ -209,6 +209,41 @@ FontProgram::~FontProgram() {
+     if (face_) FT_Done_Face(FT_Face(face_));
+ }
+ 
++std::shared_ptr<const GlyphMask> FontProgram::findGlyphMask(const GlyphMaskKey& key) const {
++    std::lock_guard<std::mutex> lk(gmaskMu_);
++    auto it = gmask_.find(key);
++    if (it == gmask_.end()) return nullptr;
++    it->second.stamp = ++gmaskClock_;
++    return it->second.mask;
++}
++
++void FontProgram::storeGlyphMask(const GlyphMaskKey& key, std::shared_ptr<GlyphMask> mask) const {
++    if (!mask) return;
++    const size_t bytes = mask->sums.size() * sizeof(float) + 32;
++    if (bytes > kGlyphMaskBudget) return;
++    std::lock_guard<std::mutex> lk(gmaskMu_);
++    auto old = gmask_.find(key);
++    if (old != gmask_.end()) {
++        gmaskBytes_ -= old->second.bytes;
++        gmask_.erase(old);
++    }
++    while (gmaskBytes_ + bytes > kGlyphMaskBudget && !gmask_.empty()) {
++        auto lru = gmask_.begin();
++        for (auto it = gmask_.begin(); it != gmask_.end(); ++it)
++            if (it->second.stamp < lru->second.stamp) lru = it;
++        gmaskBytes_ -= lru->second.bytes;
++        gmask_.erase(lru);
++    }
++    gmask_[key] = GlyphMaskEntry{std::move(mask), bytes, ++gmaskClock_};
++    gmaskBytes_ += bytes;
++}
++
++void FontProgram::trimGlyphMasks() const {
++    std::lock_guard<std::mutex> lk(gmaskMu_);
++    gmask_.clear();
++    gmaskBytes_ = 0;
++}
++
+ uint32_t FontProgram::cidFor(uint32_t code) const {
+     if (!enc_ || !enc_->hasCid()) return code;
+     return enc_->cid(code);
+@@ -538,6 +573,8 @@ void FontStore::trim(size_t keepBytes) {
+ }
+ 
+ void FontStore::trimLocked(size_t keepBytes) {
++    for (auto& [key, e] : fonts_)
++        if (e.font) e.font->trimGlyphMasks();  // glyph coverage caches go first: cheap to rebuild
+     std::vector<std::pair<uint64_t, const Dict*>> unused;
+     size_t unusedBytes = 0;
+     for (auto& [key, e] : fonts_)
+diff --git a/core/font/font.h b/core/font/font.h
+index 9fc5bf3..5226137 100644
+--- a/core/font/font.h
++++ b/core/font/font.h
+@@ -16,6 +16,38 @@
+ 
+ namespace lamina {
+ 
++// Cached coverage of one glyph for a device 2x2 matrix and a 1/4-px subpixel phase: signed-area sums on a
++// small grid (offset x0,y0 from the glyph's integer device origin). Kept as floats so the accumulated
++// coverage is bit for bit the same as rasterizing the outline again for aligned phases.
++struct GlyphMask {
++    int x0 = 0, y0 = 0, w = 0, h = 0;
++    std::vector<float> sums;
++};
++
++struct GlyphMaskKey {
++    uint32_t slot = 0;
++    uint64_t m[4] = {0, 0, 0, 0};  // exact device 2x2 matrix bits (doubles)
++    uint32_t phx = 0, phy = 0;    // exact fractional device origin bits (floats)
++    bool operator==(const GlyphMaskKey& o) const {
++        return slot == o.slot && phx == o.phx && phy == o.phy && m[0] == o.m[0] && m[1] == o.m[1] && m[2] == o.m[2] &&
++               m[3] == o.m[3];
++    }
++};
++
++struct GlyphMaskKeyHash {
++    size_t operator()(const GlyphMaskKey& k) const noexcept {
++        uint64_t h = 0x9e3779b97f4a7c15ull ^ k.slot;
++        auto mix = [&h](uint64_t x) {
++            h ^= x;
++            h *= 0xbf58476d1ce4e5b9ull;
++            h ^= h >> 29;
++        };
++        for (uint64_t x : k.m) mix(x);
++        mix((uint64_t(k.phx) << 32) | k.phy);
++        return size_t(h);
++    }
++};
++
+ // Outline in text space, 1 unit = 1 em (glyph space already divided by unitsPerEm), y up.
+ struct GlyphOutline {
+     std::vector<uint8_t> verbs;  // Verb values
+@@ -53,6 +85,11 @@ public:
+     const std::string& name() const { return name_; }
+     enum Style : uint8_t { kBold = 1, kItalic = 2, kMono = 4, kSerif = 8 };
+     uint8_t style() const { return style_; }  // Style bits, from the font descriptor and the font's name
++    // Glyph coverage cache: bounded to kGlyphMaskBudget per font (LRU) and dropped by FontStore::trim.
++    static constexpr size_t kGlyphMaskBudget = size_t(1) << 20;
++    std::shared_ptr<const GlyphMask> findGlyphMask(const GlyphMaskKey& key) const;
++    void storeGlyphMask(const GlyphMaskKey& key, std::shared_ptr<GlyphMask> mask) const;
++    void trimGlyphMasks() const;
+ 
+ private:
+     friend class FontStore;
+@@ -86,6 +123,15 @@ private:
+     bool vertLoaded_ = false;
+     std::unordered_map<uint16_t, uint16_t> vert_;  // substitutes in vertical writing: glyph -> vertical form
+     std::deque<GlyphOutline> outlines_;
++    struct GlyphMaskEntry {
++        std::shared_ptr<GlyphMask> mask;
++        size_t bytes = 0;
++        uint64_t stamp = 0;
++    };
++    mutable std::mutex gmaskMu_;
++    mutable std::unordered_map<GlyphMaskKey, GlyphMaskEntry, GlyphMaskKeyHash> gmask_;
++    mutable size_t gmaskBytes_ = 0;
++    mutable uint64_t gmaskClock_ = 0;
+ public:
+     uint32_t cidFor(uint32_t code) const;  // Type0 only
+ };
+diff --git a/core/raster/raster.cpp b/core/raster/raster.cpp
+index 1a7d789..20706a5 100644
+--- a/core/raster/raster.cpp
++++ b/core/raster/raster.cpp
+@@ -1395,6 +1395,80 @@ private:
+     }
+ 
+     // ---- text ---------------------------------------------------------------------------------
++    // Adds a cached glyph's signed-area sums at the device integer origin (ix, iy). The grid overlaps the
++    // band and the touched blocks are marked so the sweep visits them like any other accumulation.
++    void addGlyphMask(const GlyphMask& m, int ix, int iy) {
++        const int gx0 = ix + m.x0, gy0 = iy + m.y0;
++        const int r0 = std::max(gy0, Y0_), r1 = std::min(gy0 + m.h, Y1_);
++        const int x0 = std::max(gx0, 0), x1 = std::min(gx0 + m.w, W_);
++        if (r0 >= r1 || x0 >= x1) return;
++        for (int r = r0; r < r1; ++r) {
++            const float* src = &m.sums[size_t(r - gy0) * size_t(m.w)];
++            float* dst = &acc_[size_t(r - Y0_) * S_];
++            for (int x = x0; x < x1; ++x) dst[x] += src[x - gx0];
++            uint64_t* bw = &bits_[size_t(r - Y0_) * nw_];
++            for (int blk = x0 >> 4, e = (x1 - 1) >> 4; blk <= e; ++blk) bw[blk >> 6] |= 1ull << (blk & 63);
++            rmin_ = std::min(rmin_, r - Y0_);
++            rmax_ = std::max(rmax_, r - Y0_);
++        }
++    }
++    // Coverage cache lookup / miss rasterization for one solid glyph at device origin (ox, oy). The key
++    // holds the exact 2x2 matrix bits and the exact fractional origin (relative to its integer part), so a
++    // mask is only reused where the direct path would use the same geometry. Glyphs whose grid would exceed
++    // 256 px are left to the direct path.
++    bool tryCachedGlyph(const FontProgram& fp, uint16_t slot, const GlyphOutline& g, const Mat& RM, float ox, float oy,
++                        bool useCache) {
++        const int ix = int(std::floor(double(ox))), iy = int(std::floor(double(oy)));
++        const float fx = float(double(ox) - double(ix)), fy = float(double(oy) - double(iy));
++        GlyphMaskKey key;
++        key.slot = slot;
++        memcpy(&key.m[0], &RM.a, sizeof(double));
++        memcpy(&key.m[1], &RM.b, sizeof(double));
++        memcpy(&key.m[2], &RM.c, sizeof(double));
++        memcpy(&key.m[3], &RM.d, sizeof(double));
++        memcpy(&key.phx, &fx, sizeof(float));
++        memcpy(&key.phy, &fy, sizeof(float));
++        if (useCache) {
++            if (auto hit = fp.findGlyphMask(key)) {
++                st.glyphCacheHits++;
++                addGlyphMask(*hit, ix, iy);
++                return true;
++            }
++        }
++        const double phx = double(fx), phy = double(fy);
++        const Mat G0{RM.a, RM.b, RM.c, RM.d, phx, phy};
++        float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
++        for (size_t i = 0; i + 1 < g.pts.size(); i += 2) {
++            const Pt p = xf(G0, g.pts[i], g.pts[i + 1]);
++            if (!(std::isfinite(p.x) && std::isfinite(p.y))) return false;
++            minx = std::min(minx, p.x);
++            maxx = std::max(maxx, p.x);
++            miny = std::min(miny, p.y);
++            maxy = std::max(maxy, p.y);
++        }
++        if (minx > maxx) return false;
++        const int bx0 = int(std::floor(minx)) - 1, by0 = int(std::floor(miny)) - 1;
++        const int w = int(std::ceil(maxx)) + 1 - bx0, h = int(std::ceil(maxy)) + 1 - by0;
++        if (w <= 0 || h <= 0 || w > 256 || h > 256) return false;
++        RasterOptions o = opt_;
++        o.bandH = std::max(4, h);
++        Band gb(pd_, w, 0, nullptr, o);
++        gb.begin(0, h);
++        const Mat G{RM.a, RM.b, RM.c, RM.d, phx - double(bx0), phy - double(by0)};
++        gb.emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
++        auto mask = std::make_shared<GlyphMask>();
++        mask->x0 = bx0;
++        mask->y0 = by0;
++        mask->w = w;
++        mask->h = h;
++        mask->sums.resize(size_t(w) * size_t(h));
++        for (int r = 0; r < h; ++r)
++            memcpy(&mask->sums[size_t(r) * size_t(w)], &gb.acc_[size_t(r) * size_t(gb.S_)], size_t(w) * sizeof(float));
++        addGlyphMask(*mask, ix, iy);
++        if (useCache) fp.storeGlyphMask(key, mask);
++        return true;
++    }
++
+     // Glyph outlines (1 em = 1 unit) are placed with the run's 2x2 matrix at each glyph origin and
+     // accumulated together; the whole run is composited with one sweep.
+     void glyphs(const DL& d, const Cmd& c, const Mat& M) {
+@@ -1426,10 +1500,18 @@ private:
+                 Pt o = xf(M, x, y);
+                 float r = em * 1.5f + hw;
+                 if (o.y + r <= Y0_ || o.y - r >= Y1_ || o.x + r <= 0 || o.x - r >= W_) continue;
+-                const GlyphOutline& g = fp.outline(d.glyphs[c.a + i]);
++                const uint16_t gid = d.glyphs[c.a + i];
++                const GlyphOutline& g = fp.outline(gid);
+                 if (g.verbs.empty()) continue;
+                 Mat G{RM.a, RM.b, RM.c, RM.d, o.x, o.y};
+                 if (!isStroke) {
++                    // Solid glyphs always accumulate through the per-glyph mask (cached when enabled):
++                    // the cache on/off paths are then bit-identical at aligned subpixel phases. Glyphs
++                    // whose grid exceeds 256 px or have invalid coordinates fall back to direct drawing.
++                    if (opt_.glyphCache && tryCachedGlyph(fp, gid, g, RM, o.x, o.y, true)) {
++                        st.glyphsDrawn++;
++                        continue;
++                    }
+                     emitFillRaw(g.verbs.data(), uint32_t(g.verbs.size()), g.pts.data(), G);
+                 } else {
+                     poly_.clear();
+@@ -3492,7 +3574,7 @@ void rasterize(const PageDL& pd, const Viewport& vp, uint32_t* pixels, const Ras
+         for (auto& s : sts) {
+             st->pathsDrawn += s.pathsDrawn; st->edges += s.edges; st->denseFills += s.denseFills; st->dropped |= s.dropped;
+             st->problems |= s.problems;
+-            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
++            st->clipsMask += s.clipsMask; st->clipsRect += s.clipsRect; st->glyphsDrawn += s.glyphsDrawn; st->glyphCacheHits += s.glyphCacheHits; st->imagesDrawn += s.imagesDrawn; st->decDirect += s.decDirect; st->decHit += s.decHit; st->decMiss += s.decMiss;
+         }
+         st->binMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+         st->rasterMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+diff --git a/core/raster/raster.h b/core/raster/raster.h
+index fb8d1cf..9440cb0 100644
+--- a/core/raster/raster.h
++++ b/core/raster/raster.h
+@@ -30,6 +30,8 @@ struct RasterOptions {
+     // Use the SIMD kernels available on this CPU (developer override: false forces the portable scalar
+     // reference; the output is identical either way).
+     bool simd = true;
++    // Reuse per-glyph coverage masks from the font cache (developer override for differential tests).
++    bool glyphCache = true;
+     int stride = 0;  // pixels per row of the output (0: the viewport width)
+     // Checked before each band and each image decode: once set, the call returns early, leaving the output
+     // partly drawn, and reports it in RasterStats::cancelled.
+@@ -44,6 +46,7 @@ struct RasterStats {
+     uint64_t decDirect = 0, decHit = 0, decMiss = 0;  // compact path points decoded (diagnostic)
+     double binMs = 0, rasterMs = 0;
+     uint64_t pathsDrawn = 0, edges = 0, clipsMask = 0, clipsRect = 0, glyphsDrawn = 0, imagesDrawn = 0;
++    uint64_t glyphCacheHits = 0;  // solid glyphs served from the FontProgram coverage cache
+     uint64_t denseFills = 0;  // fills whose overlapping pieces were resolved by sampling (per band)
+     uint32_t dropped = 0;  // Dropped bits for limits reached while rasterizing
+     uint32_t problems = 0;  // Problem bits for damage found while rasterizing (images that cannot be decoded)
+diff --git a/tests/test_render.cpp b/tests/test_render.cpp
+index 0e03116..292bac1 100644
+--- a/tests/test_render.cpp
++++ b/tests/test_render.cpp
+@@ -68,6 +68,7 @@ struct RenderSetup {
+     bool thinFull = true;
+     int threads = 2;
+     bool simd = true;
++    bool glyphCache = true;
+     ColorOptions color;
+     ImageStore* images = nullptr;  // shared across renders (default: a fresh one)
+     bool compactLive = false;      // compact while interpreting, in batches of compactBatch coordinates
+@@ -104,6 +105,7 @@ Rendered render(const std::string& pdf, const RenderSetup& rs = {}) {
+     ro.threads = rs.threads;
+     ro.thinFull = rs.thinFull;
+     ro.simd = rs.simd;
++    ro.glyphCache = rs.glyphCache;
+     PageIndex ix;
+     buildIndex(r.pd, ix);
+     rasterize(r.pd, vp, r.px.data(), ro, &r.st, rs.index ? &ix : nullptr);
+@@ -264,6 +266,61 @@ TEST_CASE("render: text with a substituted standard font") {
+     CHECK_EQ(marks, 0);
+ }
+ 
++// Compares the cached/mask path with the original direct accumulation path for the same page.
++static int glyphDiff(const Rendered& a, const Rendered& b) {
++    if (a.px.size() != b.px.size()) return 255;
++    int maxd = 0;
++    for (size_t i = 0; i < a.px.size(); ++i) {
++        for (int ch = 0; ch < 4; ++ch)
++            maxd = std::max(maxd, std::abs(int((a.px[i] >> (8 * ch)) & 255) - int((b.px[i] >> (8 * ch)) & 255)));
++    }
++    return maxd;
++}
++
++TEST_CASE("render: glyph coverage cache matches the direct path for repeated aligned glyphs") {
++    const std::string res = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
++    std::string content = "BT /F1 12 Tf";
++    for (int i = 0; i < 4; ++i) content += " 1 0 0 1 " + std::to_string(5 + i * 20) + " 10 Tm (A) Tj";
++    content += " ET";
++    RenderSetup on, off;
++    off.glyphCache = false;
++    Rendered a = render(onePage(content, res), on);
++    Rendered b = render(onePage(content, res), off);
++    CHECK(a.ok && b.ok);
++    CHECK_EQ(a.st.glyphsDrawn, 4);
++    CHECK(a.st.glyphCacheHits > 0);  // the repeated aligned glyphs reuse the mask
++    CHECK_EQ(b.st.glyphCacheHits, 0);
++    // Relative masks and absolute device coordinates can differ by a float rounding bit at other origins.
++    CHECK(glyphDiff(a, b) <= 1);
++}
++
++TEST_CASE("render: glyph coverage cache matches the direct path at subpixel origins, rotations and fonts") {
++    const std::string res =
++        "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> "
++        "/F2 << /Type /Font /Subtype /Type1 /BaseFont /Times-Roman >> "
++        "/F3 << /Type /Font /Subtype /Type1 /BaseFont /Courier >> >>";
++    struct Case { const char* font; const char* size; const char* tm; };
++    const Case cases[] = {
++        {"/F1", "17", "1 0 0 1 10.37 10.61"},
++        {"/F1", "17", "0.9 0.2 -0.2 0.9 31.43 12.19"},
++        {"/F2", "13", "0 1 -1 0 60.27 20.53"},
++        {"/F3", "9.5", "1.2 -0.3 0.3 1.2 12.13 44.87"},
++    };
++    for (const Case& c : cases) {
++        // Draw the same glyph twice at the exact same origin so the second draw is a cache hit, plus a
++        // different size at the same origin to catch matrix-key collisions.
++        const std::string content = std::string("BT ") + c.font + " " + c.size + " Tf " + c.tm + " Tm (A) Tj " +
++                                    c.tm + " Tm (A) Tj " + c.font + " 31 Tf " + c.tm + " Tm (B) Tj ET";
++        Rendered a = render(onePage(content, res));
++        RenderSetup off;
++        off.glyphCache = false;
++        Rendered b = render(onePage(content, res), off);
++        CHECK(a.ok && b.ok);
++        CHECK(a.st.glyphCacheHits > 0);
++        CHECK(glyphDiff(a, b) <= 1);
++    }
++}
++
+ TEST_CASE("render: glyph runs off one baseline, and runs sharing a matrix") {
+     const std::string res =
+         "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 72 /LastChar 72 /Widths [500] >> >>";

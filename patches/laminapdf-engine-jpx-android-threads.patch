@@ -1,0 +1,22 @@
+diff --git a/core/image/jpx.cpp b/core/image/jpx.cpp
+index 82de336..02decf3 100644
+--- a/core/image/jpx.cpp
++++ b/core/image/jpx.cpp
+@@ -50,10 +50,14 @@ OPJ_BOOL seekFn(OPJ_OFF_T n, void* user) {
+ void quiet(const char*, void*) {}
+ 
+ // OpenJPEG's own code-block parallelism (one big image is otherwise decoded on one core).
+-// Threads inside one decode. On phones and tablets (fast and slow cores mixed) splitting one image into
+-// code-block jobs costs more than it gains: images are decoded one per thread there.
++// Threads inside one decode. On Android a scanned page is often one big image and one tile waits for the
++// whole decode: devices with at least four cores decode with two OpenJPEG workers (the SHIELD's four
++// Cortex-A15 are uniform; on mixed big.LITTLE phones the extra worker can cost a little). Smaller
++// devices and iPhones keep one worker.
+ int threads() {
+-#if defined(__ANDROID__) || (defined(__APPLE__) && TARGET_OS_IPHONE)
++#if defined(__ANDROID__)
++    return std::thread::hardware_concurrency() >= 4 ? 2 : 1;
++#elif defined(__APPLE__) && TARGET_OS_IPHONE
+     return 1;
+ #else
+     static const int n = int(std::clamp(std::thread::hardware_concurrency(), 1u, 4u));

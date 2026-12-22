@@ -1,0 +1,167 @@
+diff --git a/core/font/font.cpp b/core/font/font.cpp
+index 7a2c664..fd9b21d 100644
+--- a/core/font/font.cpp
++++ b/core/font/font.cpp
+@@ -485,12 +485,39 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
+            (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
+ }
+ 
++// File names tried for a substitute font: the Liberation file first, then the system font of that family
++// installed by Android (Roboto, NotoSerif or DroidSansMono; Droid* on old releases) when the directory
++// holds no Liberation fonts.
++static std::vector<std::string> substituteFileNames(const std::string& name) {
++    std::vector<std::string> out{name};
++    auto styleAfter = [&](std::string_view prefix, std::string& style) {
++        if (name.compare(0, prefix.size(), prefix) != 0) return false;
++        style = name.substr(prefix.size());  // Regular, Bold, Italic or BoldItalic
++        return true;
++    };
++    std::string style;
++    if (styleAfter("LiberationSans-", style)) {  // Android's sans-serif
++        out.push_back("Roboto-" + style);
++        if (style == "Regular") out.push_back("DroidSans");
++        else if (style == "Bold") out.push_back("DroidSans-Bold");
++    } else if (styleAfter("LiberationSerif-", style)) {  // Android's serif
++        out.push_back("NotoSerif-" + style);
++        out.push_back("DroidSerif-" + style);
++    } else if (styleAfter("LiberationMono-", style)) {  // Android's monospace: a single upright face
++        out.push_back("DroidSansMono");
++    }
++    return out;
++}
++
+ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std::string& name) {
+     auto& buf = subst_[name];
+     if (!buf) {
+         buf = std::make_shared<std::vector<uint8_t>>();
+-        std::ifstream in(substituteDir_ + "/" + name + ".ttf", std::ios::binary);
+-        buf->assign(std::istreambuf_iterator<char>(in), {});
++        for (const std::string& file : substituteFileNames(name)) {
++            std::ifstream in(substituteDir_ + "/" + file + ".ttf", std::ios::binary);
++            buf->assign(std::istreambuf_iterator<char>(in), {});
++            if (!buf->empty()) break;
++        }
+     }
+     return buf;
+ }
+diff --git a/core/font/font.h b/core/font/font.h
+index ab0d8c8..9fc5bf3 100644
+--- a/core/font/font.h
++++ b/core/font/font.h
+@@ -93,7 +93,8 @@ public:
+ // One per document. Thread-safe.
+ class FontStore {
+ public:
+-    // 'substituteDir': directory of the substitute fonts for non-embedded fonts.
++    // 'substituteDir': directory of the substitute fonts for non-embedded fonts; when a Liberation file is
++    // missing there, its Android system fallback is tried (Roboto, NotoSerif, DroidSansMono).
+     explicit FontStore(std::string substituteDir = "fonts");
+     ~FontStore();
+     // The font of a font dictionary; whoever holds it keeps it in memory.
+diff --git a/examples/viewer/CMakeLists.txt b/examples/viewer/CMakeLists.txt
+index f24816f..9b42764 100644
+--- a/examples/viewer/CMakeLists.txt
++++ b/examples/viewer/CMakeLists.txt
+@@ -35,6 +35,12 @@ endif()
+ set_target_properties(${viewer} PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+   MACOSX_BUNDLE_BUNDLE_NAME "LaminaPDF Viewer" MACOSX_BUNDLE_GUI_IDENTIFIER io.github.securecmd.laminapdf.viewer)
+ target_link_libraries(${viewer} PRIVATE LaminaPDF::laminapdf SDL3::SDL3)
++if(ANDROID)
++  set(LAMINA_VIEWER_FONT_DIR "/system/fonts")
++else()
++  set(LAMINA_VIEWER_FONT_DIR "${LAMINA_SUBSTITUTE_FONT_DIR}")
++endif()
++target_compile_definitions(${viewer} PRIVATE LAMINA_VIEWER_FONT_DIR="${LAMINA_VIEWER_FONT_DIR}")
+ if(MSVC)
+   target_compile_options(${viewer} PRIVATE /W4 $<$<BOOL:${LAMINA_WERROR}>:/WX>)
+ else()
+diff --git a/examples/viewer/android/AndroidManifest.xml b/examples/viewer/android/AndroidManifest.xml
+index b6637d2..0d978ee 100644
+--- a/examples/viewer/android/AndroidManifest.xml
++++ b/examples/viewer/android/AndroidManifest.xml
+@@ -6,7 +6,7 @@
+     android:versionCode="6"
+     android:versionName="0.5.0">
+ 
+-    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="35" />
++    <uses-sdk android:minSdkVersion="27" android:targetSdkVersion="35" />
+     <uses-feature android:glEsVersion="0x00020000" />
+     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+ 
+diff --git a/examples/viewer/android/build.sh b/examples/viewer/android/build.sh
+index 8e017cf..7dfc1fe 100755
+--- a/examples/viewer/android/build.sh
++++ b/examples/viewer/android/build.sh
+@@ -16,10 +16,10 @@ BT="$SDK/build-tools/$(ls "$SDK/build-tools" | sort -V | tail -1)"
+ JAR="$SDK/platforms/$(ls "$SDK/platforms" | sort -V | tail -1)/android.jar"
+ JDK_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}"
+ B="${BUILD_DIR:-$ROOT/build/android-viewer}"
+-ABI=arm64-v8a
++ABI="${ABI:-arm64-v8a}"
+ 
+ cmake -S "$ROOT" -B "$B/native" -DCMAKE_BUILD_TYPE=Release \
+-  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$ABI -DANDROID_PLATFORM=android-28 \
++  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$ABI -DANDROID_PLATFORM="${ANDROID_PLATFORM:-android-28}" -DANDROID_ARM_NEON="${ANDROID_ARM_NEON:-OFF}" -DLAMINA_WERROR="${LAMINA_WERROR:-ON}" \
+   -DLAMINA_VIEWER=ON -DLAMINA_TESTS=OFF -DLAMINA_TOOLS=OFF >/dev/null
+ cmake --build "$B/native" --target main --parallel >/dev/null
+ 
+@@ -33,11 +33,16 @@ cp "$B/native/examples/viewer/libmain.so" "$(find "$B/native" -name libSDL3.so |
+ SDL_JAVA="$(find "$B/native/_deps" -path '*android-project/app/src/main/java' -type d | head -1)"
+ "${JDK_BIN}javac" -nowarn --release 11 -cp "$JAR" -d "$APK/classes" \
+   $(find "$SDL_JAVA" "$HERE/src" -name '*.java')
+-"$BT/d8" --release --min-api 28 --lib "$JAR" --output "$APK" $(find "$APK/classes" -name '*.class')
++"$BT/d8" --release --min-api "${MIN_API:-28}" --lib "$JAR" --output "$APK" $(find "$APK/classes" -name '*.class')
+ 
+ "$BT/aapt2" link --manifest "$HERE/AndroidManifest.xml" -I "$JAR" -o "$APK/base.apk"
+ (cd "$APK" && zip -q base.apk classes.dex lib/$ABI/*.so)
+-"$BT/zipalign" -f -P 16 4 "$APK/base.apk" "$APK/aligned.apk"
++# -P (16 KB page alignment) needs build-tools 35+; older tools only page-align with -p.
++if "$BT/zipalign" 2>&1 | grep -q -- '-P'; then
++  "$BT/zipalign" -f -P 16 4 "$APK/base.apk" "$APK/aligned.apk"
++else
++  "$BT/zipalign" -f -p 4 "$APK/base.apk" "$APK/aligned.apk"
++fi
+ 
+ KS="$B/debug.keystore"
+ [ -f "$KS" ] || "${JDK_BIN}keytool" -genkeypair -keystore "$KS" -storepass android -keypass android -alias debug \
+diff --git a/examples/viewer/viewer.c b/examples/viewer/viewer.c
+index 1ffd974..7ffa065 100644
+--- a/examples/viewer/viewer.c
++++ b/examples/viewer/viewer.c
+@@ -2198,6 +2198,7 @@ int main(int argc, char** argv) {
+     lp_context_options co;
+     lp_context_options_init(&co);
+     co.disk_cache_dir = C.cache_dir;
++    co.font_dir = LAMINA_VIEWER_FONT_DIR;
+     if (lp_context_create(&co, &V.ctx) != LP_OK) {
+         SDL_Log("LaminaPDF: %s", lp_error_message());
+         return 1;
+diff --git a/include/laminapdf/laminapdf.h b/include/laminapdf/laminapdf.h
+index 509ab1d..037999e 100644
+--- a/include/laminapdf/laminapdf.h
++++ b/include/laminapdf/laminapdf.h
+@@ -75,7 +75,8 @@ typedef struct lp_context lp_context;
+ typedef struct lp_context_options {
+     uint32_t size;
+     int threads;          /* default threads per call; 0 = number of cores                                */
+-    const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
++    const char* font_dir; /* substitutes for fonts that are not embedded: Liberation fonts, else the      */
++                          /* platform's (Android: Roboto, NotoSerif, DroidSansMono); NULL = none         */
+     size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
+                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
+@@ -786,10 +787,10 @@ typedef struct lp_font {
+     lp_font_type type;
+     int composite;            /* a Type0 font                                                                */
+     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
+-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+-                              /* "" when embedded                                                            */
+-    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
+-                              /* text is not drawn                                                           */
++    const char* substitute;   /* not embedded: the substitute wanted, e.g. "LiberationSans-Bold"; "" when    */
++                              /* embedded                                                                    */
++    int substitute_available; /* the substitute, or its fallback, was found in the context's font_dir; when  */
++                              /* not, the font's text is not drawn                                           */
+     const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
+                               /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
+     int page;                 /* the first page that refers to it; -1 when only the form's default resources */

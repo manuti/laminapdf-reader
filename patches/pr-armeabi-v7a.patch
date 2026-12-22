@@ -1,0 +1,62 @@
+From 76bd96bdb4884bad132be4861403b4d27bc56058 Mon Sep 17 00:00:00 2001
+From: "J.A. Nache" <nache.nache@gmail.com>
+Date: Sun, 20 Dec 2026 18:27:27 +0100
+Subject: [PATCH 1/2] Android: allow API 27 and armeabi-v7a builds
+
+The SHIELD Tablet K1 runs Android 8.1 (API 27) on a 32-bit ARMv7 Tegra K1.
+Lower minSdk to 27 and package armeabi-v7a alongside arm64-v8a so the reader can be built and installed there.
+---
+ android/app/build.gradle.kts | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+index 70969c0..16fc671 100644
+--- a/android/app/build.gradle.kts
++++ b/android/app/build.gradle.kts
+@@ -19,11 +19,11 @@ android {
+ 
+     defaultConfig {
+         applicationId = "com.laminapdf.reader"
+-        minSdk = 28
++        minSdk = 27
+         targetSdk = 36
+         versionCode = 1
+         versionName = "0.0.1"
+-        ndk { abiFilters += listOf("arm64-v8a") }
++        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
+     }
+ 
+     buildTypes {
+-- 
+2.43.0
+
+
+From d5617225d82c68863415e967666ae297ca3aa082 Mon Sep 17 00:00:00 2001
+From: "J.A. Nache" <nache.nache@gmail.com>
+Date: Sun, 20 Dec 2026 18:27:27 +0100
+Subject: [PATCH 2/2] Set Android system font directory for non-embedded fonts
+
+The reader created the engine context without font_dir, so fonts that are not embedded in the PDF had no substitute and their text was not drawn on Android. Point font_dir at /system/fonts.
+---
+ core/src/reader.cpp | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/core/src/reader.cpp b/core/src/reader.cpp
+index 2f84837..87ee189 100644
+--- a/core/src/reader.cpp
++++ b/core/src/reader.cpp
+@@ -80,6 +80,11 @@ lpr_status lpr_core_create(lpr_core** out) {
+     lp_context_options o;
+     lp_context_options_init(&o);
+     o.cache_budget = kEngineCacheBytes;  // decoded images per document; without a budget they stay until trimmed
++#ifdef __ANDROID__
++    // Substitutes for fonts that are not embedded: the engine expects a font directory, and device
++    // system fonts live in /system/fonts.
++    o.font_dir = "/system/fonts";
++#endif
+     lp_status s = lp_context_create(&o, &core->engine);
+     if (s != LP_OK) {
+         delete core;
+-- 
+2.43.0
+

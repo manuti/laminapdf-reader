@@ -1,0 +1,130 @@
+--- a/core/raster/raster.cpp
++++ b/core/raster/raster.cpp
+@@ -23,7 +23,7 @@
+ 
+ #include <algorithm>
+ #include <bit>
+-#if defined(__aarch64__)
++#if defined(__aarch64__) || defined(__ARM_NEON)
+ #include <arm_neon.h>
+ #endif
+ #include <climits>
+@@ -139,15 +139,49 @@
+ // rounding); the scalar path stays as the reference and is selected with RasterOptions::simd = false.
+ namespace simd {
+ 
++#if defined(__aarch64__) || defined(__ARM_NEON)
++// Any lane set? AArch64 has a horizontal max; ARMv7 combines the two halves with a pairwise max.
++inline uint32_t anyLane(uint32x4_t v) {
+ #if defined(__aarch64__)
++    return vmaxvq_u32(v);
++#else
++    const uint32x2_t m = vpmax_u32(vget_low_u32(v), vget_high_u32(v));
++    return vget_lane_u32(vpmax_u32(m, m), 0);
++#endif
++}
++
++// The low byte of each 32-bit lane replicated over the lane's 4 bytes (a 16-entry table lookup: AArch64
++// has vqtbl1q_u8, ARMv7 two 8-byte vtbl2_u8 over the same 16-byte table).
++inline uint8x16_t spreadLowByte(uint32x4_t ai, uint8x16_t spread) {
++#if defined(__aarch64__)
++    return vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread);
++#else
++    const uint8x16_t bytes = vreinterpretq_u8_u32(ai);
++    const uint8x8x2_t table = {{vget_low_u8(bytes), vget_high_u8(bytes)}};
++    return vcombine_u8(vtbl2_u8(table, vget_low_u8(spread)), vtbl2_u8(table, vget_high_u8(spread)));
++#endif
++}
++
++// floor(x) for non-negative x (the even-odd winding formula only uses |sum|). AArch64 rounds down in one
++// instruction; ARMv7 truncates and converts back, exact below 2^23 where floats are all integral.
++inline float32x4_t floorNonNegative(float32x4_t x) {
++#if defined(__aarch64__)
++    return vrndmq_f32(x);
++#else
++    const uint32x4_t large = vcgeq_f32(x, vdupq_n_f32(8388608.f));
++    const float32x4_t trunc = vcvtq_f32_s32(vcvtq_s32_f32(x));
++    return vbslq_f32(large, x, trunc);
++#endif
++}
++
+ // d = (d * (256 - ai) + c * ai) >> 8 per colour channel, alpha forced opaque; every term fits 16 bits.
+ inline uint8x16_t blend4(uint8x16_t d, uint8x16_t c, uint8x16_t ai) {
+     const uint16x8_t k256 = vdupq_n_u16(256);
+-    uint16x8_t ail = vmovl_u8(vget_low_u8(ai)), aih = vmovl_high_u8(ai);
++    uint16x8_t ail = vmovl_u8(vget_low_u8(ai)), aih = vmovl_u8(vget_high_u8(ai));
+     uint16x8_t lo = vmulq_u16(vmovl_u8(vget_low_u8(d)), vsubq_u16(k256, ail));
+-    uint16x8_t hi = vmulq_u16(vmovl_high_u8(d), vsubq_u16(k256, aih));
++    uint16x8_t hi = vmulq_u16(vmovl_u8(vget_high_u8(d)), vsubq_u16(k256, aih));
+     lo = vmlaq_u16(lo, vmovl_u8(vget_low_u8(c)), ail);
+-    hi = vmlaq_u16(hi, vmovl_high_u8(c), aih);
++    hi = vmlaq_u16(hi, vmovl_u8(vget_high_u8(c)), aih);
+     uint8x16_t r = vcombine_u8(vshrn_n_u16(lo, 8), vshrn_n_u16(hi, 8));
+     return vorrq_u8(r, vreinterpretq_u8_u32(vdupq_n_u32(0xff000000u)));
+ }
+@@ -156,7 +190,7 @@
+ // Constant alpha a (kMinCov < a < 0.996) over n pixels: blendOpaque on each.
+ inline void blendSpanOpaque(uint32_t* p, int n, uint32_t c, float a) {
+     int x = 0;
+-#if defined(__aarch64__)
++#if defined(__aarch64__) || defined(__ARM_NEON)
+     if (a < 0.996f) {
+         const uint8_t ai = uint8_t(uint32_t(a * 256.f + 0.5f));
+         const uint8x16_t cv = vreinterpretq_u8_u32(vdupq_n_u32(c)), av = vdupq_n_u8(ai);
+@@ -169,7 +203,7 @@
+ 
+ // 16 pixels whose running winding sums are known: coverage, threshold and blendOpaque on each.
+ inline bool blendBlockOpaque(uint32_t* p, const float* sums, bool eo, uint32_t c, float alpha) {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) || defined(__ARM_NEON)
+     const float32x4_t one = vdupq_n_f32(1.f), two = vdupq_n_f32(2.f), half = vdupq_n_f32(0.5f);
+     const float32x4_t minCov = vdupq_n_f32(kMinCov), full = vdupq_n_f32(0.996f), al = vdupq_n_f32(alpha);
+     const uint8x16_t cv8 = vreinterpretq_u8_u32(vdupq_n_u32(c));
+@@ -180,17 +214,17 @@
+     for (int i = 0; i < 16; i += 4) {
+         float32x4_t a = vabsq_f32(vld1q_f32(sums + i));
+         if (eo) {
+-            a = vsubq_f32(a, vmulq_f32(two, vrndmq_f32(vmulq_f32(a, half))));
++            a = vsubq_f32(a, vmulq_f32(two, floorNonNegative(vmulq_f32(a, half))));
+             a = vbslq_f32(vcgtq_f32(a, one), vsubq_f32(two, a), a);
+         } else {
+             a = vminq_f32(one, a);
+         }
+         const uint32x4_t paint = vcgtq_f32(a, minCov);
+-        if (vmaxvq_u32(paint) == 0) continue;
++        if (anyLane(paint) == 0) continue;
+         a = vmulq_f32(a, al);
+         const uint32x4_t opaque = vcgeq_f32(a, full);
+         const uint32x4_t ai = vcvtq_u32_f32(vaddq_f32(vmulq_f32(a, vdupq_n_f32(256.f)), half));
+-        const uint8x16_t ai8 = vqtbl1q_u8(vreinterpretq_u8_u32(ai), spread);
++        const uint8x16_t ai8 = spreadLowByte(ai, spread);
+         const uint32x4_t d = vld1q_u32(p + i);
+         uint32x4_t r = vreinterpretq_u32_u8(blend4(vreinterpretq_u8_u32(d), cv8, ai8));
+         r = vbslq_u32(opaque, cOpaque, r);
+@@ -204,6 +238,8 @@
+ }
+ 
+ // As blendSpanOpaque under a clip mask m: pixel x gets alpha (a * m[x]) / 255, none where m[x] is 0.
++// ARMv7 has no vector float divide (vdivq_f32) and a reciprocal multiply is not bit-exact with the scalar
++// division, so the masked kernels stay scalar there (plan B: never relax the bit-exact differential test).
+ inline void blendSpanMasked(uint32_t* p, const uint8_t* m, int n, uint32_t c, float a) {
+     int x = 0;
+ #if defined(__aarch64__)
+@@ -285,7 +321,7 @@
+ }
+ 
+ inline float prefix16(float* row, float s, float* sums, bool useSimd) {
+-#if defined(__aarch64__)
++#if defined(__aarch64__) || defined(__ARM_NEON)
+     if (useSimd) {
+         const float32x4_t z = vdupq_n_f32(0.f);
+         float32x4_t carry = vdupq_n_f32(s);
+@@ -296,7 +332,7 @@
+             v = vaddq_f32(carry, v);
+             vst1q_f32(sums + i, v);
+             vst1q_f32(row + i, z);
+-            carry = vdupq_laneq_f32(v, 3);
++            carry = vdupq_n_f32(vgetq_lane_f32(v, 3));
+         }
+         return vgetq_lane_f32(carry, 0);
+     }

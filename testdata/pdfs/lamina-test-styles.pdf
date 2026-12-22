@@ -1,0 +1,48 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >> >> /Contents 4 0 R >>
+endobj
+4 0 obj
+<< /Length 238 >>
+stream
+BT /F1 28 Tf 60 760 Td (Regular Helvetica) Tj ET
+BT /F2 28 Tf 60 700 Td (Bold Helvetica) Tj ET
+BT /F3 28 Tf 60 640 Td (Italic Helvetica) Tj ET
+BT /F4 28 Tf 60 580 Td (BoldItalic Helvetica) Tj ET
+BT /F1 40 Tf 60 80 Td (LaminaPDF OK) Tj ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+7 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Oblique >>
+endobj
+8 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-BoldOblique >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000271 00000 n 
+0000000559 00000 n 
+0000000629 00000 n 
+0000000704 00000 n 
+0000000782 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+864
+%%EOF

@@ -1,0 +1,577 @@
+--- a/core/content/interpreter.cpp
++++ b/core/content/interpreter.cpp
+@@ -57,7 +57,9 @@
+ #endif
+ 
+     template <class V>
+-    ContentChain(Document& doc, const V* arr, const Stream* single) : doc_(doc), single_(single) {
++    ContentChain(Document& doc, const V* arr, const Stream* single,
++                 void (*progress)(void*, int64_t, int64_t) = nullptr, void* progressUser = nullptr)
++        : doc_(doc), single_(single), progress_(progress), progressUser_(progressUser) {
+         if (arr)
+             for (const Obj& o : *arr) items_.push_back(&o);
+         join_ = items_.size() > 1;
+@@ -89,15 +91,19 @@
+             std::vector<uint8_t> b;
+             b.swap(spare_);
+             b.clear();
++            const int64_t streamTotal = int64_t(s->len);
++            if (progress_) progress_(progressUser_, 0, streamTotal);
+             if (s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, s))) {
+                 pipeEnd_ = false;
+                 fill(b, kPiece);
++                reportProgress();
+             } else {
+                 bool dmg = false;
+                 doc_.decode(s, b, true, &dmg);
+                 damaged |= dmg;
+                 b.push_back('\n');  // streams are separated as if by white space
+                 bytes += b.size();
++                if (progress_) progress_(progressUser_, streamTotal, streamTotal);
+             }
+             ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+             keep_.push_back(std::move(b));
+@@ -121,6 +127,7 @@
+         b.assign(from, end);
+         const size_t at = size_t(p - from);
+         fill(b, at + want);
++        reportProgress();
+         if (!pending) {  // nothing points into the old windows any more
+             spare_.swap(keep_.back());
+             keep_.clear();
+@@ -136,6 +143,13 @@
+     bool damaged = false;  // a stream's data is damaged
+ 
+ private:
++    void reportProgress() {
++        if (!progress_ || !pipe_) return;
++        const size_t total = pipe_->total();
++        size_t done = std::min(pipe_->consumed(), total);
++        if (pipeEnd_) done = total;  // the stream ended: whatever it left unread is trailing bytes
++        progress_(progressUser_, int64_t(done), int64_t(total));
++    }
+     // Appends pieces to b until it holds 'want' bytes or the contents end (each stream followed by the
+     // separating space).
+     void fill(std::vector<uint8_t>& b, size_t want) {
+@@ -147,6 +161,8 @@
+                     missing = true;
+                     continue;
+                 }
++                const int64_t streamTotal = int64_t(so.s->len);
++                if (progress_) progress_(progressUser_, 0, streamTotal);
+                 if (so.s->len >= kPipeMin && (pipe_ = InflatePipe::open(doc_, so.s))) continue;
+                 const size_t at = b.size();
+                 bool dmg = false;
+@@ -160,6 +176,7 @@
+                 }
+                 b.push_back('\n');
+                 bytes += b.size() - at;
++                if (progress_) progress_(progressUser_, streamTotal, streamTotal);
+                 continue;
+             }
+             const size_t at = b.size();
+@@ -171,6 +188,7 @@
+                 pipeEnd_ = true;
+                 b.push_back('\n');
+                 bytes += 1;
++                reportProgress();  // the stream ended: report it complete before the next one starts
+             }
+         }
+     }
+@@ -181,6 +199,8 @@
+ 
+     Document& doc_;
+     const Stream* single_;
++    void (*progress_)(void*, int64_t, int64_t) = nullptr;
++    void* progressUser_ = nullptr;
+     std::vector<const Obj*> items_;
+     size_t i_ = 0;
+     std::vector<std::vector<uint8_t>> keep_;
+@@ -350,7 +370,8 @@
+             return;
+         }
+         // One stream at a time, never the whole page contents at once (a map page can hold 90 MB of them).
+-        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr);
++        ContentChain chain(doc_, co.t == ObjType::Arr ? &co.a->v : nullptr, co.t == ObjType::Strm ? co.s : nullptr,
++                           opt_.progress, opt_.progressUser);
+         const uint8_t* p = nullptr;
+         size_t n = 0;
+         if (chain.next(p, n, false)) {
+@@ -591,14 +612,98 @@
+         c.pts.push_back(float(m.b * x + m.d * y + m.f));
+     }
+ 
++    // Consecutive 2-point solid strokes (m x y l x y S) with one paint are kept in one Segments command:
++    // the raster then strokes them directly, without decoding a path per stroke or compositing each one.
++    struct SegRun {
++        bool valid = false;
++        uint32_t dl = 0;
++        uint16_t ocg = 0;
++        uint32_t start = 0;  // first float of the run in DL::segs
++        uint32_t count = 0;
++        Paint paint;
++        float hw = 0;  // half stroke width plus reach, for the command box
++        float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
++    } segs_;
++    static constexpr uint32_t kSegRunMax = 1024;  // keeps each command's box local
++
++    void flushSegments() {
++        SegRun& r = segs_;
++        if (!r.valid) return;
++        DL& dl = out_.dls[r.dl];
++        Cmd cmd{Op::Segments, kStroke, r.ocg, paintIndex(r.paint), r.start, r.count, 0, {}};
++        dl.setBox(cmd, r.x0 - r.hw, r.y0 - r.hw, r.x1 + r.hw, r.y1 + r.hw);
++        dl.cmds.push_back(cmd);
++        out_.st.paths += r.count;
++        out_.st.segments += r.count;
++        r.valid = false;
++    }
++
++    // A single solid stroked segment: appends it to the pending run (or starts a new one).
++    void appendSegment(Ctx& c, DL& dl) {
++        Paint p = c.gs.paint;
++        p.width = c.gs.lineWidthUser * float(c.gs.ctm.scale());
++        p.fill = 0;
++        p.dash = 0;
++        p.fillShade = 0;
++        p.strokeShade = 0;
++        const float hw = std::max(p.width, 0.f) * 0.5f * strokeReach(p);
++        const float ax = c.pts[0], ay = c.pts[1], bx = c.pts[2], by = c.pts[3];
++        const float sx0 = std::min(ax, bx), sx1 = std::max(ax, bx);
++        const float sy0 = std::min(ay, by), sy1 = std::max(ay, by);
++        SegRun& r = segs_;
++        if (r.valid) {
++            bool flush = r.dl != c.dl || r.ocg != c.ocg || !(r.paint == p) || r.count >= kSegRunMax;
++            if (!flush) {  // a segment far from the run's own box starts a new run
++                // The run's own extent (or a few stroke widths, for zero-length dots) sets the reach.
++                const double d = std::max({double(r.x1 - r.x0), double(r.y1 - r.y0), 4.0 * double(r.hw), 1e-3});
++                const double gx = std::max(0.0, std::max(double(r.x0) - sx1, double(sx0) - r.x1));
++                const double gy = std::max(0.0, std::max(double(r.y0) - sy1, double(sy0) - r.y1));
++                flush = gx > d || gy > d;
++            }
++            if (flush) flushSegments();
++        }
++        if (!r.valid) {
++            r.valid = true;
++            r.dl = c.dl;
++            r.ocg = c.ocg;
++            r.paint = p;
++            r.hw = hw;
++            r.start = uint32_t(dl.segs.size());
++            r.count = 0;
++            r.x0 = sx0; r.y0 = sy0; r.x1 = sx1; r.y1 = sy1;
++        } else {
++            r.x0 = std::min(r.x0, sx0); r.y0 = std::min(r.y0, sy0);
++            r.x1 = std::max(r.x1, sx1); r.y1 = std::max(r.y1, sy1);
++        }
++        dl.segs.push_back(ax);
++        dl.segs.push_back(ay);
++        dl.segs.push_back(bx);
++        dl.segs.push_back(by);
++        ++r.count;
++    }
++
+     void emitPath(Ctx& c, uint8_t flags) {
+         DL& dl = out_.dls[c.dl];
+         if (c.verbs.empty() || (!(flags & (kFill | kStroke)) && !c.clipPending)) {  // "n" without clip: discard
++            flushSegments();
+             c.clipPending = false;
+             c.verbs.clear();
+             c.pts.clear();
+             return;
+         }
++        // Fast path: one solid stroked segment, no clip, no dash, no pattern (m x y l x y S). Only opaque
++        // Normal strokes: grouping them into one composite is exact for what the eye sees, while
++        // semi-transparent or blended strokes would compound differently than when painted one by one.
++        if (flags == kStroke && !c.clipPending && c.verbs.size() == 2 && c.pts.size() == 4 &&
++            c.verbs[0] == uint8_t(Verb::Move) && c.verbs[1] == uint8_t(Verb::Line) &&
++            c.gs.dashUser.empty() && !c.gs.strokePattern && (c.gs.paint.stroke >> 24) == 0xff &&
++            c.gs.paint.blend == 0) {
++            appendSegment(c, dl);
++            c.verbs.clear();
++            c.pts.clear();
++            return;
++        }
++        flushSegments();
+         uint32_t v0 = uint32_t(dl.verbs.size()), p0 = uint32_t(dl.pts.size() / 2);
+         dl.verbs.insert(dl.verbs.end(), c.verbs.begin(), c.verbs.end());
+         dl.pts.insert(dl.pts.end(), c.pts.begin(), c.pts.end());
+@@ -652,6 +757,7 @@
+     }
+ 
+     void popClips(Ctx& c, int toDepth) {
++        flushSegments();
+         DL& dl = out_.dls[c.dl];
+         while (c.gs.clipDepth > toDepth) {
+             Cmd cmd{Op::ClipPop, 0, 0, 0, 0, 0, 0, {32767, 32767, -32768, -32768}};
+@@ -739,6 +845,7 @@
+ 
+     // Interprets the cells of the tiling patterns met so far, and of those they use in turn.
+     void drainTiles() {
++        flushSegments();
+         for (size_t i = 0; i < pendingTiles_.size(); ++i) {
+             PendingTile t = std::move(pendingTiles_[i]);
+             std::vector<uint64_t> forms = std::move(activeForms_);
+@@ -1652,6 +1759,7 @@
+     }
+ 
+     void inlineImage(Ctx& c, const uint8_t*& p, const uint8_t* end) {
++        flushSegments();
+         Parser ps{p, end, &tmp_};
+         const uint8_t* dictBeg = p;
+         const uint8_t* dictEnd = p;
+@@ -2028,6 +2136,7 @@
+                 uint32_t k = 0;
+                 for (size_t i = 0; i < len; ++i) k |= uint32_t(s[i]) << (8 * i);
+                 if (k == K("BI")) {
++                    flushSegments();  // the image paints after the pending segment run
+                     // the whole inline image (up to EI) must be in the window
+                     while (kWindow && win && !hasEI(p, end)) {
+                         const auto w = chain->refill(tok, p, end, size_t(end - p) * 2 + ContentChain::kPiece, true);
+@@ -2103,6 +2212,7 @@
+                 end = np + nn;
+             }
+         }
++        flushSegments();
+         if ((nops_ > 0 || !arr_.empty()) && !cancelled_) problem(kProblemSyntax);  // operands without an operator
+         // unwind
+         while (!c.stack.empty()) {
+@@ -2117,6 +2227,8 @@
+     // Inlined into the lexer loops: one call per operator otherwise shows on slower cores.
+     LAMINA_ALWAYS_INLINE void exec(Ctx& c, uint32_t k) {
+         out_.st.ops++;
++        // Painting order: the pending segment run goes before anything that is not its own path ops.
++        if (k != K("m") && k != K("l") && k != K("S")) flushSegments();
+         GState& g = c.gs;
+         if (c.uncolored)
+             switch (k) {
+--- a/core/content/interpreter.h
++++ b/core/content/interpreter.h
+@@ -29,6 +29,10 @@
+     // Checked between operators: once set, interpretation stops and interpretPage returns false.
+     const std::atomic<bool>* cancel = nullptr;
+     TextSink* text = nullptr;  // collects the page's text (Unicode and quads) when set
++    // Progress of the page's content streams while they are read: bytes of the current stream consumed
++    // and its total (its compressed size, 0 when unknown).
++    void (*progress)(void* user, int64_t done, int64_t total) = nullptr;
++    void* progressUser = nullptr;
+ };
+ 
+ // Returns false when opt.cancel stopped it (the display list is then incomplete).
+--- a/core/displaylist/display_list.h
++++ b/core/displaylist/display_list.h
+@@ -37,7 +37,7 @@
+ 
+ enum class Verb : uint8_t { Move, Line, Cubic, Close };
+ 
+-enum class Op : uint8_t { Path, ClipPush, ClipPop, Glyphs, Image, Shading, Instance };
++enum class Op : uint8_t { Path, Segments, ClipPush, ClipPop, Glyphs, Image, Shading, Instance };
+ 
+ enum : uint8_t {
+     kFill = 1,
+@@ -185,8 +185,10 @@
+     uint8_t flags;
+     uint16_t ocg;     // optional content group index (0 = none)
+     uint32_t paint;   // index into paints
+-    uint32_t a;       // Path/Clip: first verb    | Glyphs: first glyph | Image/Instance/Shading: matrix index
+-    uint32_t b;       // Path/Clip: verb count    | Glyphs: count | font<<16 | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
++    uint32_t a;       // Path/Clip: first verb    | Segments: first float in DL::segs | Glyphs: first glyph
++                      // | Image/Instance/Shading: matrix index
++    uint32_t b;       // Path/Clip: verb count    | Segments: segment count | Glyphs: count | font<<16
++                      // | Instance: sub-DL index | Image: index in PageDL::images (or obj num)
+     uint32_t c;       // Path/Clip: first point   | Glyphs: first float of the run in DL::glyphPos (see there)
+     int16_t bb[4];    // bbox x0, y0, x1, y1 in the DL's box frame, rounded outwards (DL::box / DL::setBox)
+ };
+@@ -210,6 +212,7 @@
+     Vec<uint8_t> verbs;
+     Vec<float> pts;  // x,y pairs
+     Vec<uint8_t> geom;  // compact geometry: per path origin, verb runs, zigzag-varint point deltas
++    Vec<float> segs;    // Segments: x0,y0,x1,y1 per 2-point stroke, in DL units (not compacted)
+     float gq = 0;               // compact quantum (DL units); 0 = raw encoding
+     bool gExactF = false;       // all coordinates < 2^24 quanta: float math is exact
+     int32_t gox = 0, goy = 0;   // compact origin of the DL, in quanta
+@@ -253,8 +256,8 @@
+     Vec<Mat> mats;
+     // Memory in use: the vectors take system pages, where capacity beyond the size is never touched.
+     size_t bytes() const {
+-        return cmds.size() * sizeof(Cmd) + verbs.size() + pts.size() * 4 + geom.size() + glyphPos.size() * 4 +
+-               glyphs.size() * 2 + mats.size() * sizeof(Mat);
++        return cmds.size() * sizeof(Cmd) + verbs.size() + pts.size() * 4 + geom.size() + segs.size() * 4 +
++               glyphPos.size() * 4 + glyphs.size() * 2 + mats.size() * sizeof(Mat);
+     }
+ };
+ 
+--- a/core/raster/raster.cpp
++++ b/core/raster/raster.cpp
+@@ -488,7 +488,7 @@
+     // ---- command dispatch -------------------------------------------------------------------
+     void cmd(const DL& d, const Cmd& c, const Mat& M, float sc, int depth, bool test) {
+         if (c.op != Op::ClipPush && c.op != Op::ClipPop && pd_.hidden(c, opt_.ocgHidden)) return;  // clips keep the stack balanced
+-        if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
++        if (c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+             mode_ = c.paint < (*paints_).size() ? (*paints_)[c.paint].blend : 0;
+             updateSimple();
+         }
+@@ -503,6 +503,16 @@
+                 path(d, c, M, sc);
+                 break;
+             }
++            case Op::Segments: {
++                if (test && validBox(d.box(c))) {
++                    const Paint& p = (*paints_)[c.paint];
++                    float pad = (c.flags & kStroke) ? std::max(p.width * sc, 1.f) * 0.5f + 1 : 1;
++                    DevBox b = xfBox(M, d.box(c));
++                    if (b.y1 + pad <= Y0_ || b.y0 - pad >= Y1_ || b.x1 + pad <= 0 || b.x0 - pad >= W_) return;
++                }
++                segments(d, c, M, sc);
++                break;
++            }
+             case Op::ClipPush: pushClip(d, c, M); break;
+             case Op::ClipPop:
+                 if (clips_.size() > 1) clips_.pop_back();
+@@ -1170,6 +1180,65 @@
+         }
+     }
+ 
++    // A run of solid two-point strokes with one paint (Op::Segments): stroked directly, without decoding a
++    // path or flattening a polyline, all edges of the run in one coverage pass and one composite.
++    void segments(const DL& d, const Cmd& c, const Mat& M, float sc) {
++        const Paint& p = (*paints_)[c.paint];
++        if (!(p.stroke >> 24)) return;
++        if (clips_.back().x0 >= clips_.back().x1 || clips_.back().y0 >= clips_.back().y1) return;
++        ensureMask(int(clips_.size()) - 1);
++        st.pathsDrawn++;
++        float wdev = p.width * sc / vpx_, hw = 0.5f * vpx_, alpha = 1.f;
++        if (wdev >= 1.f) hw = wdev * 0.5f * vpx_;
++        else if (wdev > 0.f && !thinFull_) alpha = wdev;
++        const StrokeStyle ss{p.cap, p.join, p.miter};
++        const float ext = hw * 1.4143f + 2.f;
++        const float* sg = d.segs.data() + c.a;
++        float curAlpha = -1.f;
++        for (uint32_t k = 0; k < c.b; ++k, sg += 4) {
++            Pt a = xf(M, sg[0], sg[1]), b = xf(M, sg[2], sg[3]);
++            float dx = b.x - a.x, dy = b.y - a.y;
++            // Same micro-segment rule as emitStroke: under 1/64 px only the start dot (caps) is drawn.
++            const bool dot = std::fabs(dx) + std::fabs(dy) < 1.f / 64;
++            if (dot) b = a;
++            if (std::max(a.y, b.y) + ext < Y0_ || std::min(a.y, b.y) - ext > Y1_ || std::max(a.x, b.x) + ext < 0 ||
++                std::min(a.x, b.x) - ext > W_)
++                continue;
++            float segAlpha = alpha;
++            if (wdev < 1.f && thinFull_) {  // as path(): true coverage for very long thin lines (see thinBoost)
++                const float x0 = std::min(a.x, b.x) - hw, x1 = std::max(a.x, b.x) + hw;
++                const float y0 = std::min(a.y, b.y) - hw, y1 = std::max(a.y, b.y) + hw;
++                const float area = std::max(x1 - x0, 1.f) * std::max(y1 - y0, 1.f);
++                if (area >= 4096.f)
++                    segAlpha *= thinBoost(std::sqrt(dx * dx + dy * dy), DevBox{x0, y0, x1, y1}, wdev);
++            }
++            if (segAlpha != curAlpha) {
++                if (curAlpha >= 0) composite(false, p.stroke, curAlpha);
++                curAlpha = segAlpha;
++            }
++            if (dot) {  // degenerate subpath: a dot for round and square caps, nothing for butt
++                if (ss.cap == 1) disc(a, hw);
++                else if (ss.cap == 2) {
++                    Pt q[4] = {{a.x - hw, a.y - hw}, {a.x + hw, a.y - hw}, {a.x + hw, a.y + hw}, {a.x - hw, a.y + hw}};
++                    polyPos(q, 4);
++                }
++                continue;
++            }
++            Pt s0 = a, s1 = b;
++            if (ss.cap == 2 && hw > 1.f) {  // square caps lengthen the segment (as strokePoly)
++                const float L = std::sqrt(dx * dx + dy * dy);
++                s0 = {a.x - dx / L * hw, a.y - dy / L * hw};
++                s1 = {b.x + dx / L * hw, b.y + dy / L * hw};
++            }
++            quadSeg(s0, s1, hw);
++            if (ss.cap == 1 && hw > 1.f) {  // round caps
++                capAt(a, b, hw, ss.cap);
++                capAt(b, a, hw, ss.cap);
++            }
++        }
++        if (curAlpha >= 0) composite(false, p.stroke, curAlpha);
++    }
++
+     // Strokes thinner than a pixel are drawn one pixel wide and opaque, as other viewers do, so that fine lines
+     // of drawings stay visible. When a path packs its lines closer than about a pixel, that would cover its
+     // whole area with the line colour and hide everything below; there the opacity falls back towards the
+@@ -2153,7 +2222,7 @@
+                     if (c.b < pd_.dls.size() && std::find(dls.begin(), dls.end(), c.b) == dls.end()) dls.push_back(c.b);
+                     continue;
+                 }
+-                if (c.op != Op::Path && c.op != Op::Glyphs) continue;
++                if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Glyphs) continue;
+                 if (c.paint >= (*paints_).size()) continue;
+                 const Paint& p = (*paints_)[c.paint];
+                 for (uint16_t r : {p.fillShade, p.strokeShade})
+@@ -2206,7 +2275,7 @@
+         int mode = -2;  // nothing painted yet
+         for (const Cmd& c : pd_.dls[dl].cmds) {
+             int m;
+-            if (c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
++            if (c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) {
+                 m = c.paint < (*paints_).size() ? int((*paints_)[c.paint].blend) : int(kBlendNormal);
+             } else if (c.op == Op::Instance && c.b < pd_.dls.size()) {
+                 const GroupInfo* g = (c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() ? &(*groups_)[c.paint - 1] : nullptr;
+@@ -2700,8 +2769,8 @@
+         bool r = false;
+         if (depth < 16)
+             for (const Cmd& c : pd_.dls[dl].cmds) {
+-                if ((c.op == Op::Path || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) && c.paint < (*paints_).size() &&
+-                    (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
++                if ((c.op == Op::Path || c.op == Op::Segments || c.op == Op::Glyphs || c.op == Op::Image || c.op == Op::Shading) &&
++                    c.paint < (*paints_).size() && (*paints_)[c.paint].blend != kBlendNormal) { r = true; break; }
+                 if (c.op == Op::Instance) {
+                     if ((c.flags & kGroup) && c.paint > 0 && c.paint <= (*groups_).size() && (*groups_)[c.paint - 1].blend != kBlendNormal) { r = true; break; }
+                     if (blendInside(c.b, depth + 1)) { r = true; break; }
+@@ -3056,10 +3125,14 @@
+             if (!open.empty()) { ix.popOf[open.back()] = i; open.pop_back(); }
+             continue;
+         }
+-        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
++        if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image &&
++            c.op != Op::Shading)
++            continue;
+         if (!validBox(d.box(c))) { ix.always.push_back(i); continue; }
+         // Strokes may extend beyond the bbox by half their width.
+-        float pad = (c.op == Op::Path && (c.flags & kStroke)) ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint]) : 0.f;
++        float pad = ((c.op == Op::Path || c.op == Op::Segments) && (c.flags & kStroke))
++                        ? pd.paints[c.paint].width * 0.5f * strokeReach(pd.paints[c.paint])
++                        : 0.f;
+         int cx0 = cellOf((d.box(c)[0] - pad - ix.x0) / ix.cw, ix.g), cx1 = cellOf((d.box(c)[2] + pad - ix.x0) / ix.cw, ix.g);
+         int cy0 = cellOf((d.box(c)[1] - pad - ix.y0) / ix.ch, ix.g), cy1 = cellOf((d.box(c)[3] + pad - ix.y0) / ix.ch, ix.g);
+         if (size_t(cx1 - cx0 + 1) * size_t(cy1 - cy0 + 1) * 4 > size_t(ix.g) * size_t(ix.g)) {  // a large part of the page
+@@ -3199,12 +3272,15 @@
+             for (auto& b : bins) b.push_back(i);
+             continue;
+         }
+-        if (c.op != Op::Path && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image && c.op != Op::Shading) continue;
++        if (c.op != Op::Path && c.op != Op::Segments && c.op != Op::Instance && c.op != Op::Glyphs && c.op != Op::Image &&
++            c.op != Op::Shading)
++            continue;
+         if (pd.hidden(c, opt.ocgHidden)) continue;
+         int b0 = 0, b1 = nb - 1;
+         if (validBox(d.box(c))) {
+             float pad = 2;
+-            if (c.op == Op::Path && (c.flags & kStroke)) pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
++            if ((c.op == Op::Path || c.op == Op::Segments) && (c.flags & kStroke))
++                pad += std::max(pd.paints[c.paint].width * sc, 1.f) * 0.5f;
+             DevBox bx = xfBox(vp.m, d.box(c));
+             if (bx.x1 + pad <= 0 || bx.x0 - pad >= vp.w || bx.y1 + pad <= 0 || bx.y0 - pad >= vp.h) continue;
+             if (!(pad < 1e7f)) pad = 1e7f;  // NaN / huge stroke widths
+--- a/core/syntax/filters.h
++++ b/core/syntax/filters.h
+@@ -40,7 +40,8 @@
+ // whole output; onPiece returns false to stop. Damaged data ends the output where it breaks, as flateDecode.
+ // Returns the number of bytes delivered.
+ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
+-                   const std::function<bool(const uint8_t*, size_t)>& onPiece);
++                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
++                   const std::function<void(size_t)>& consumed = nullptr);
+ // The same decoding on several threads, for large streams: the output is flateChunks', delivered in order in
+ // buffers of any size. False, having delivered nothing, when the stream is smaller than this pays for (with
+ // 'chunk' 0) or not plainly zlib-wrapped: flateChunks then does the work. 'chunk' (compressed bytes each thread
+--- a/core/syntax/filters.cpp
++++ b/core/syntax/filters.cpp
+@@ -337,10 +337,12 @@
+ }
+ 
+ size_t flateChunks(const uint8_t* in, size_t n, size_t piece,
+-                   const std::function<bool(const uint8_t*, size_t)>& onPiece) {
++                   const std::function<bool(const uint8_t*, size_t)>& onPiece,
++                   const std::function<void(size_t)>& consumed) {
+     if (piece == 0) return 0;
+     std::vector<uint8_t> buf(piece);
+     size_t have = 0, total = 0;
++    const uint8_t* const in0 = in;
+     z_stream zs{};
+     if (inflateStart(zs, in, n) != Z_OK) return 0;
+     for (;;) {
+@@ -354,6 +356,7 @@
+         zs.next_out = buf.data() + have;
+         zs.avail_out = uInt(piece - have);
+         const int ret = inflate(&zs, Z_NO_FLUSH);
++        if (consumed) consumed(size_t(zs.next_in - in0));
+         have = piece - zs.avail_out;
+         const bool done = ret == Z_STREAM_END || (ret != Z_OK && ret != Z_BUF_ERROR) ||
+                           (ret == Z_BUF_ERROR && zs.avail_in == 0 && n == 0);
+--- a/core/syntax/inflate_pipe.h
++++ b/core/syntax/inflate_pipe.h
+@@ -2,6 +2,7 @@
+ // SPDX-License-Identifier: MIT
+ // A Flate stream inflated on a helper thread while its reader uses what came before.
+ #pragma once
++#include <atomic>
+ #include <condition_variable>
+ #include <cstdint>
+ #include <cstring>
+@@ -28,9 +29,11 @@
+                 const ByteSource* source = nullptr)
+         : own_(std::move(own)) {
+         if (!own_.empty()) data = own_.data(), len = own_.size(), source = nullptr;
++        total_ = len;
+         th_ = std::thread([this, data, len, parallel, source] {
+             size_t released = 0;
+-            auto consumed = [&released, data, source](size_t k) {
++            auto consumed = [this, &released, data, source](size_t k) {
++                consumed_.store(k, std::memory_order_relaxed);
+                 if (!source || k <= released) return;
+                 source->release(data + released, k - released);
+                 released = k;
+@@ -44,9 +47,10 @@
+                 return true;
+             };
+             if (!parallel || !flateParallel(data, len, push, 0, 0, consumed))
+-                flateChunks(data, len, kPiece, [&push](const uint8_t* b, size_t n) {
+-                    return push(std::vector<uint8_t>(b, b + n));
+-                });
++                flateChunks(
++                    data, len, kPiece,
++                    [&push](const uint8_t* b, size_t n) { return push(std::vector<uint8_t>(b, b + n)); },
++                    consumed);
+             std::lock_guard<std::mutex> lk(mu_);
+             done_ = true;
+             cv_.notify_all();
+@@ -62,6 +66,9 @@
+     }
+     InflatePipe(const InflatePipe&) = delete;
+     InflatePipe& operator=(const InflatePipe&) = delete;
++    // Compressed bytes of the stream the inflater has read so far (monotonic; at most total()).
++    size_t consumed() const { return consumed_.load(std::memory_order_relaxed); }
++    size_t total() const { return total_; }
+     // Up to 'cap' bytes; 0 at the end of the stream.
+     size_t read(uint8_t* out, size_t cap) {
+         size_t got = 0;
+@@ -93,6 +100,8 @@
+ 
+ private:
+     std::vector<uint8_t> own_;
++    std::atomic<size_t> consumed_{0};
++    size_t total_ = 0;
+     std::mutex mu_;
+     std::condition_variable cv_;
+     std::deque<std::vector<uint8_t>> ready_;
+--- a/capi/laminapdf.cpp
++++ b/capi/laminapdf.cpp
+@@ -862,6 +862,8 @@
+         io.formsOnly = o && o->annotations == LP_ANNOTS_FORMS;
+         io.intent = pg->intent;
+         io.cancel = o && o->cancel ? &o->cancel->fired : nullptr;
++        io.progress = o ? o->progress : nullptr;
++        io.progressUser = o ? o->progress_user : nullptr;
+         if (!o || o->text) {
+             pg->sink = std::make_unique<TextSink>();
+             io.text = pg->sink.get();
+--- a/include/laminapdf/laminapdf.h
++++ b/include/laminapdf/laminapdf.h
+@@ -275,6 +275,10 @@
+     int text;          /* collect the page's text for lp_page_text; default 1                              */
+     int intent;        /* lp_intent; default LP_INTENT_VIEW. Also the layer visibility of renders without */
+                        /* lp_render_params.layers, of the page's text and of its images                   */
++    /* Optional progress of the page's content streams, called on the loading thread: bytes of the current
++       stream consumed so far and its total (the compressed size, 0 when unknown). */
++    void (*progress)(void* user, int64_t stream_bytes_done, int64_t stream_bytes_total);
++    void* progress_user; /* passed to progress */
+ } lp_load_options;
+ 
+ LP_API void lp_load_options_init(lp_load_options* options);

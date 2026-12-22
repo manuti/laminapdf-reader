@@ -1,0 +1,89 @@
+diff --git a/core/font/font.cpp b/core/font/font.cpp
+index 7a2c664..fd9b21d 100644
+--- a/core/font/font.cpp
++++ b/core/font/font.cpp
+@@ -485,12 +485,39 @@ std::string FontStore::substituteName(const std::string& baseName, int flags) {
+            (bold && italic ? "BoldItalic" : bold ? "Bold" : italic ? "Italic" : "Regular");
+ }
+ 
++// File names tried for a substitute font: the Liberation file first, then the system font of that family
++// installed by Android (Roboto, NotoSerif or DroidSansMono; Droid* on old releases) when the directory
++// holds no Liberation fonts.
++static std::vector<std::string> substituteFileNames(const std::string& name) {
++    std::vector<std::string> out{name};
++    auto styleAfter = [&](std::string_view prefix, std::string& style) {
++        if (name.compare(0, prefix.size(), prefix) != 0) return false;
++        style = name.substr(prefix.size());  // Regular, Bold, Italic or BoldItalic
++        return true;
++    };
++    std::string style;
++    if (styleAfter("LiberationSans-", style)) {  // Android's sans-serif
++        out.push_back("Roboto-" + style);
++        if (style == "Regular") out.push_back("DroidSans");
++        else if (style == "Bold") out.push_back("DroidSans-Bold");
++    } else if (styleAfter("LiberationSerif-", style)) {  // Android's serif
++        out.push_back("NotoSerif-" + style);
++        out.push_back("DroidSerif-" + style);
++    } else if (styleAfter("LiberationMono-", style)) {  // Android's monospace: a single upright face
++        out.push_back("DroidSansMono");
++    }
++    return out;
++}
++
+ const std::shared_ptr<std::vector<uint8_t>>& FontStore::substituteData(const std::string& name) {
+     auto& buf = subst_[name];
+     if (!buf) {
+         buf = std::make_shared<std::vector<uint8_t>>();
+-        std::ifstream in(substituteDir_ + "/" + name + ".ttf", std::ios::binary);
+-        buf->assign(std::istreambuf_iterator<char>(in), {});
++        for (const std::string& file : substituteFileNames(name)) {
++            std::ifstream in(substituteDir_ + "/" + file + ".ttf", std::ios::binary);
++            buf->assign(std::istreambuf_iterator<char>(in), {});
++            if (!buf->empty()) break;
++        }
+     }
+     return buf;
+ }
+diff --git a/core/font/font.h b/core/font/font.h
+index ab0d8c8..9fc5bf3 100644
+--- a/core/font/font.h
++++ b/core/font/font.h
+@@ -93,7 +93,8 @@ public:
+ // One per document. Thread-safe.
+ class FontStore {
+ public:
+-    // 'substituteDir': directory of the substitute fonts for non-embedded fonts.
++    // 'substituteDir': directory of the substitute fonts for non-embedded fonts; when a Liberation file is
++    // missing there, its Android system fallback is tried (Roboto, NotoSerif, DroidSansMono).
+     explicit FontStore(std::string substituteDir = "fonts");
+     ~FontStore();
+     // The font of a font dictionary; whoever holds it keeps it in memory.
+diff --git a/include/laminapdf/laminapdf.h b/include/laminapdf/laminapdf.h
+index 509ab1d..037999e 100644
+--- a/include/laminapdf/laminapdf.h
++++ b/include/laminapdf/laminapdf.h
+@@ -75,7 +75,8 @@ typedef struct lp_context lp_context;
+ typedef struct lp_context_options {
+     uint32_t size;
+     int threads;          /* default threads per call; 0 = number of cores                                */
+-    const char* font_dir; /* substitutes for fonts that are not embedded; NULL = none                     */
++    const char* font_dir; /* substitutes for fonts that are not embedded: Liberation fonts, else the      */
++                          /* platform's (Android: Roboto, NotoSerif, DroidSansMono); NULL = none         */
+     size_t cache_budget;  /* bytes of decoded images kept per document; 0 = keep all until trimmed        */
+     const char* disk_cache_dir; /* folder (UTF-8) where views keep page images between runs, created if    */
+                           /* missing; NULL = none. Best in a folder the system may clear and does not back up */
+@@ -786,10 +787,10 @@ typedef struct lp_font {
+     lp_font_type type;
+     int composite;            /* a Type0 font                                                                */
+     int embedded;             /* the font program is in the file; always for Type3 fonts                     */
+-    const char* substitute;   /* not embedded: the font the engine draws it with, e.g. "LiberationSans-Bold"; */
+-                              /* "" when embedded                                                            */
+-    int substitute_available; /* the substitute was found in the context's font_dir; when not, the font's   */
+-                              /* text is not drawn                                                           */
++    const char* substitute;   /* not embedded: the substitute wanted, e.g. "LiberationSans-Bold"; "" when    */
++                              /* embedded                                                                    */
++    int substitute_available; /* the substitute, or its fallback, was found in the context's font_dir; when  */
++                              /* not, the font's text is not drawn                                           */
+     const char* encoding;     /* "WinAnsiEncoding", "Identity-H", the name of an embedded CMap, …; "custom"  */
+                               /* for an encoding with /Differences or an unnamed CMap; "" for the font's own */
+     int page;                 /* the first page that refers to it; -1 when only the form's default resources */
