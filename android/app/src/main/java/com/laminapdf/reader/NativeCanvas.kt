@@ -60,7 +60,8 @@ class NativeCanvas(density: Float, cacheBytes: Long = 0, cacheDir: String? = nul
     /** Writes the whole document with its edits to another file (fd open for writing, empty). 0 on success. */
     fun saveCopy(fd: Int): Int = nativeSaveFd(handle, fd, false)
 
-    fun open(fd: Int): Int = nativeOpenFd(handle, fd)
+    /** Opens the document; password null when the file is not encrypted. */
+    fun open(fd: Int, password: String? = null): Int = nativeOpenFd(handle, fd, password)
     val pageCount: Int get() = nativePageCount(handle)
 
     // Render thread.
@@ -285,7 +286,7 @@ class NativeCanvas(density: Float, cacheBytes: Long = 0, cacheDir: String? = nul
 
     private external fun nativeCreate(density: Float, cacheBytes: Long, cacheDir: String?): Long
     private external fun nativeDestroy(handle: Long)
-    private external fun nativeOpenFd(handle: Long, fd: Int): Int
+    private external fun nativeOpenFd(handle: Long, fd: Int, password: String?): Int
     private external fun nativePageCount(handle: Long): Int
     private external fun nativeGpuAttach(handle: Long, contextLost: Boolean): Int
     private external fun nativeGpuDetach(handle: Long, contextLost: Boolean)
@@ -342,7 +343,7 @@ class NativeCanvas(density: Float, cacheBytes: Long = 0, cacheDir: String? = nul
     companion object {
         const val STATUS_OK = 0
         const val STATUS_PASSWORD = 4
-        const val STATS_SIZE = 19
+        const val STATS_SIZE = 20
 
         const val DRAW_AGAIN = 1
         const val DRAW_PRESENT = 2

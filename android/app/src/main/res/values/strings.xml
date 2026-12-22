@@ -21,7 +21,11 @@
     <string name="remove_from_recent">Remove from Recent</string>
     <string name="overlay">Overlay</string>
     <string name="open_failed">This file can\'t be opened.</string>
-    <string name="open_password">This file needs a password, which this version can\'t ask for yet.</string>
+    <string name="password_title">This document is protected. Enter its password.</string>
+    <string name="password_hint">Password</string>
+    <string name="password_wrong">Wrong password. Try again.</string>
+    <string name="rendering_page">Rendering page… %1$d / %2$d</string>
+    <string name="rendering_page_progress">Rendering page… %1$d / %2$d · %3$d%%</string>
     <string name="library">Library</string>
     <string name="settings">Settings</string>
     <string name="page_of">%1$d / %2$d</string>

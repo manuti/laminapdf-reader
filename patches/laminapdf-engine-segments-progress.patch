@@ -11,6 +11,52 @@ index 5acac03..d05dcad 100644
          if (!o || o->text) {
              pg->sink = std::make_unique<TextSink>();
              io.text = pg->sink.get();
+diff --git a/capi/view.cpp b/capi/view.cpp
+index bf3d973..0330f4e 100644
+--- a/capi/view.cpp
++++ b/capi/view.cpp
+@@ -187,6 +187,8 @@ struct lp_view {
+     // Diagnostics.
+     int64_t previewMicros = 0, previewCount = 0, pageLoads = 0, pageLoadMicros = 0, diskMisses = 0,
+             diskMicros = 0, screenWanted = 0, screenPresent = 0, updates = 0;
++    std::atomic<int> loadPercent{0};     // page load progress, 0..100, while pages are being loaded
++    std::atomic<int> pageLoadsActive{0}; // page loads in flight
+     std::array<int32_t, 256> recent{};  // the last renders' times, microseconds
+     size_t recentCount = 0;
+ 
+@@ -449,7 +451,24 @@ void renderJob(lp_view* v, const Key& key, lp_cancel* cancel, uint64_t gen) {
+             lo.intent = v->opt.intent;
+             lo.text = 0;
+             lo.cancel = cancel;
++            struct LoadProgress {
++                lp_view* v;
++            };
++            LoadProgress prog{v};
++            lo.progress = [](void* user, int64_t done, int64_t total) {
++                if (total <= 0) return;
++                auto* p = static_cast<LoadProgress*>(user);
++                const int pct = int(std::clamp<int64_t>(done * 100 / total, 0, 100));
++                int cur = p->v->loadPercent.load(std::memory_order_relaxed);
++                while (pct > cur &&
++                       !p->v->loadPercent.compare_exchange_weak(cur, pct, std::memory_order_relaxed)) {}
++            };
++            lo.progress_user = &prog;
++            if (v->pageLoadsActive.fetch_add(1, std::memory_order_relaxed) == 0)
++                v->loadPercent.store(0, std::memory_order_relaxed);
+             st = lp_page_load(v->doc, key.page, &lo, &slot->page);
++            if (v->pageLoadsActive.fetch_sub(1, std::memory_order_relaxed) == 1)
++                v->loadPercent.store(100, std::memory_order_relaxed);
+             if (st != LP_OK && st != LP_ERR_CANCELLED) slot->failed = true;
+             loadUs = since(loadStart);
+         }
+@@ -1120,6 +1139,7 @@ void lp_view_get_stats(lp_view* v, lp_view_stats* s) {
+         s->disk_pending = v->disk->pending();
+     }
+     s->updates = v->updates;
++    s->load_percent = float(v->loadPercent.load(std::memory_order_relaxed));
+ }
+ 
+ int lp_view_tile_infos(lp_view* v, lp_view_tile_info* out, int cap) {
 diff --git a/core/content/interpreter.cpp b/core/content/interpreter.cpp
 index cb9d486..9fa4826 100644
 --- a/core/content/interpreter.cpp
@@ -662,7 +708,7 @@ index afd85cf..37da3cf 100644
      std::condition_variable cv_;
      std::deque<std::vector<uint8_t>> ready_;
 diff --git a/include/laminapdf/laminapdf.h b/include/laminapdf/laminapdf.h
-index 6ce7dd7..709db28 100644
+index 6ce7dd7..6588246 100644
 --- a/include/laminapdf/laminapdf.h
 +++ b/include/laminapdf/laminapdf.h
 @@ -294,6 +294,10 @@ typedef struct lp_load_options {
@@ -676,3 +722,11 @@ index 6ce7dd7..709db28 100644
  } lp_load_options;
  
  LP_API void lp_load_options_init(lp_load_options* options);
+@@ -1373,6 +1377,7 @@ typedef struct lp_view_stats {
+     uint64_t disk_usage;          /* bytes the context's disk cache uses (0 without one)                  */
+     size_t disk_pending;          /* pixel bytes waiting to be written to it                              */
+     int64_t updates;              /* lp_view_update calls                                                 */
++    float load_percent;           /* the page being loaded: compressed bytes read, 0..100                 */
+ } lp_view_stats;
+ 
+ LP_API void lp_view_stats_init(lp_view_stats* stats);

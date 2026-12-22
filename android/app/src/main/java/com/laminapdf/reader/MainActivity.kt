@@ -28,7 +28,10 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
@@ -37,7 +40,9 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -60,6 +65,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.mutableIntStateOf
@@ -177,8 +184,14 @@ private fun Viewer(
     val context = LocalContext.current
     val activity = context as? MainActivity
     val density = context.resources.displayMetrics.density
-    val canvas = remember { NativeCanvas(density, tileCacheBytes(context), java.io.File(context.cacheDir, "pages").path) }
+    val canvas = remember { NativeCanvas(density, tileCacheBytes(context), pageCacheDir(context).path) }
     var status by remember { mutableStateOf<Int?>(null) }
+    var openStartNs by remember { mutableStateOf(0L) }
+    var password by remember { mutableStateOf<String?>(null) }
+    var passwordWrong by remember { mutableStateOf(false) }
+    var openAttempt by remember { mutableIntStateOf(0) }
+    var contentShown by remember { mutableStateOf(false) }
+    var loadPercent by remember { mutableIntStateOf(0) }
     var overlay by remember { mutableStateOf(BuildConfig.DEBUG && !settings.epaper) }
     var view by remember { mutableStateOf<CanvasView?>(null) }
     var page by remember { mutableIntStateOf(0) }
@@ -261,16 +274,22 @@ private fun Viewer(
         view?.panel = if (epaper) Epaper.panel else null
         page = canvas.currentPage
     }
-    LaunchedEffect(uri, generation) {
+    // Opening reads the file off the main thread. A wrong password leaves the dialog open; a right one
+    // replaces the document, so the same canvas serves every retry.
+    LaunchedEffect(uri, generation, password, openAttempt) {
+        openStartNs = System.nanoTime()
+        contentShown = false
+        loadPercent = 0
         val reopening = generation > 0
         val keep = if (reopening) canvas.readingPoint() else null
         // Opening reads the file: off the main thread.
         status = withContext(Dispatchers.IO) {
             openDescriptor(context, uri)?.use { pfd ->
                 stamp = fileStamp(pfd)
-                canvas.open(pfd.fd)
+                canvas.open(pfd.fd, password)
             } ?: -1
         }
+        passwordWrong = status == NativeCanvas.STATUS_PASSWORD && password != null
         pageCount = canvas.pageCount
         page = canvas.currentPage
         if (status == NativeCanvas.STATUS_OK) {
@@ -303,6 +322,23 @@ private fun Viewer(
         }
         hasLayers = status == NativeCanvas.STATUS_OK && canvas.layerRows().isNotEmpty()
         android.util.Log.i("LaminaReader", "open $uri: status $status, $pageCount pages, e-paper $epaper")
+    }
+    // A large page can take a long time to load and render: the canvas presents blank frames meanwhile, so
+    // wait for a presented frame with a tile on the GPU (tiles_cached, presents) before hiding the
+    // placeholder. pageCount is known as soon as the document is adopted, so it shows up right away.
+    LaunchedEffect(status, pageCount, uri, generation) {
+        if (status != NativeCanvas.STATUS_OK || pageCount <= 0) return@LaunchedEffect
+        val s = FloatArray(NativeCanvas.STATS_SIZE)
+        while (true) {
+            canvas.stats(s)
+            loadPercent = s[19].toInt()
+            if (s[5] > 0f && s[16] > 0f) {
+                contentShown = true
+                android.util.Log.i("LaminaReader", "first tile: %.0f ms after open".format((System.nanoTime() - openStartNs) / 1_000_000.0))
+                break
+            }
+            delay(200)
+        }
     }
     LaunchedEffect(outline, contents) {
         while (contents && outline.items.isNotEmpty()) {
@@ -584,8 +620,30 @@ private fun Viewer(
                 }
                 when (status) {
                     null, NativeCanvas.STATUS_OK -> {}
-                    NativeCanvas.STATUS_PASSWORD -> Message(stringResource(R.string.open_password))
+                    NativeCanvas.STATUS_PASSWORD -> Unit  // the dialog below asks for the password
                     else -> Message(stringResource(R.string.open_failed))
+                }
+                if (status == NativeCanvas.STATUS_PASSWORD) {
+                    PasswordDialog(
+                        wrong = passwordWrong,
+                        onSubmit = { password = it; openAttempt++ },
+                        onCancel = onClose,
+                    )
+                }
+                // Large pages render blank frames while their first tiles load: show progress until one is on screen.
+                if (status == NativeCanvas.STATUS_OK && pageCount > 0 && !contentShown) {
+                    Column(
+                        Modifier.align(Alignment.Center),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        if (!epaper) CircularProgressIndicator()
+                        Text(
+                            if (loadPercent > 0) stringResource(R.string.rendering_page_progress, page + 1, pageCount, loadPercent)
+                            else stringResource(R.string.rendering_page, page + 1, pageCount),
+                            Modifier.padding(top = 12.dp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
                 if (updated) {
                     Text(
@@ -804,6 +862,63 @@ internal fun openDescriptor(context: android.content.Context, uri: Uri, write: B
         android.util.Log.w("LaminaReader", "cannot open $uri", e)
         null
     }
+
+/** Asks for the password of an encrypted document; a wrong one shows an error and asks again. */
+@Composable
+private fun PasswordDialog(wrong: Boolean, onSubmit: (String) -> Unit, onCancel: () -> Unit) {
+    var text by remember { mutableStateOf("") }
+    Box(
+        Modifier.fillMaxSize().background(Color(0x52000000))
+            .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
+    ) {
+        // Near the top: the keyboard never covers the field and its buttons in either orientation.
+        Column(
+            Modifier.align(Alignment.TopCenter).padding(top = 72.dp).width(360.dp)
+                .background(MaterialTheme.colorScheme.surface).padding(16.dp)
+                .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) {},
+        ) {
+            Text(stringResource(R.string.password_title), fontSize = 16.sp, fontWeight = FontWeight.Medium)
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { if (text.isNotEmpty()) onSubmit(text) }),
+                isError = wrong,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                placeholder = { Text(stringResource(R.string.password_hint), fontSize = 13.sp) },
+            )
+            if (wrong) {
+                Text(
+                    stringResource(R.string.password_wrong),
+                    Modifier.padding(top = 4.dp),
+                    fontSize = 13.sp,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onCancel) { Text(stringResource(R.string.cancel)) }
+                TextButton(onClick = { if (text.isNotEmpty()) onSubmit(text) }, enabled = text.isNotEmpty()) {
+                    Text(stringResource(R.string.open))
+                }
+            }
+        }
+    }
+}
+
+/** Disk tile cache keyed by the engine source hash so tiles from another rasterizer build are never reused. */
+private fun pageCacheDir(context: android.content.Context): File {
+    val root = File(context.cacheDir, "pages")
+    val current = File(root, BuildConfig.ENGINE_HASH)
+    current.mkdirs()
+    if (root.listFiles()?.any { it.name != current.name } == true) {
+        Thread {
+            root.listFiles()?.forEach { if (it.name != current.name) it.deleteRecursively() }
+        }.apply { isDaemon = true }.start()
+    }
+    return current
+}
 
 /** GPU memory for tiles: smaller on 4 GB devices, to stay within the app's memory ceiling there. */
 private fun tileCacheBytes(context: android.content.Context): Long {

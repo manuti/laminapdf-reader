@@ -462,6 +462,7 @@ void publishStats(lpr_canvas* c, float frameMs) {
     s.presents = c->presents;
     s.full_refreshes = c->fullRefreshes;
     s.settle_ms_last = c->settleMsLast;
+    s.load_percent = float(vs.load_percent);
     std::lock_guard<std::mutex> lock(c->statsMutex);
     c->published = s;
 }
