@@ -602,6 +602,7 @@ private fun Viewer(uri: Uri, settings: ReaderSettings, recents: RecentsStore, on
                         },
                         onCancel = onClose,
                     )
+                    NativeCanvas.STATUS_MEMORY -> Message(stringResource(R.string.open_too_large))
                     else -> Message(stringResource(R.string.open_failed))
                 }
                 // No clickable modifier: touches must keep reaching the CanvasView underneath. No page

@@ -65,6 +65,9 @@ SecureCMD/laminapdf PRs):
 - `laminapdf-engine-contents-parallel-inflate.patch`: parallel inflate for 4 MiB+ Flate content streams.
 - `laminapdf-engine-cancel-opposite-edges.patch`: cancel bit-identical opposite edges in dense fills
   (includes BoquitaPDF MIT attribution).
+- `laminapdf-engine-mmap-arena.patch`: reserved virtual-address window for file mappings on 32-bit Linux
+  and Android (so a large PDF still maps after fragmentation) and `LP_ERR_MEMORY` when a file cannot be
+  mapped; the reader shows "This file is too large to open on this device." for that case.
 
 `laminapdf-engine-glyph-coverage-cache.patch` is kept out of the applied stack: it caused text corruption
 on real PDFs (issue #14 in the reader fork). A redesigned version with an exact matrix/origin key and a

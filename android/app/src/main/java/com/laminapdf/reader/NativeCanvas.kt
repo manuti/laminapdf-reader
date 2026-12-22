@@ -239,6 +239,7 @@ class NativeCanvas(
     companion object {
         const val STATUS_OK = 0
         const val STATUS_PASSWORD = 4
+        const val STATUS_MEMORY = 5
         const val STATS_SIZE = 22
 
         const val DRAW_AGAIN = 1

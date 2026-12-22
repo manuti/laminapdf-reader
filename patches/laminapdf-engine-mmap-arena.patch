@@ -1,0 +1,297 @@
+diff --git a/capi/laminapdf.cpp b/capi/laminapdf.cpp
+index ae5491e..bad7f26 100644
+--- a/capi/laminapdf.cpp
++++ b/capi/laminapdf.cpp
+@@ -512,12 +512,13 @@ lp_status lp_document_open_file(lp_context* ctx, const char* path, const char* p
+     if (!ctx || !path || !out) return fail(LP_ERR_ARGUMENT, "null argument");
+     LP_GUARD_BEGIN
+     std::string err;
++    bool outOfMemory = false;
+     FileStamp stamp;
+     stamp.kind = FileStamp::Path;
+     stamp.path = path;
+     if (readStamp(stamp, stamp) != LP_FILE_UNCHANGED) stamp.kind = FileStamp::None;
+-    auto src = mapFile(path, err);
+-    if (!src) return fail(LP_ERR_IO, err.c_str());
++    auto src = mapFile(path, err, &outOfMemory);
++    if (!src) return fail(outOfMemory ? LP_ERR_MEMORY : LP_ERR_IO, err.c_str());
+     lp_status s = openSource(ctx, std::move(src), password, out);
+     if (s == LP_OK) (*out)->file = std::move(stamp);
+     return s;
+@@ -528,11 +529,12 @@ lp_status lp_document_open_fd(lp_context* ctx, int fd, const char* password, lp_
+     if (!ctx || fd < 0 || !out) return fail(LP_ERR_ARGUMENT, "null argument or bad descriptor");
+     LP_GUARD_BEGIN
+     std::string err;
+-    auto src = mapFd(fd, err);
++    bool outOfMemory = false;
++    auto src = mapFd(fd, err, &outOfMemory);
+ #ifdef _WIN32
+     if (!src) return fail(LP_ERR_UNSUPPORTED, err.c_str());
+ #else
+-    if (!src) return fail(LP_ERR_IO, err.c_str());
++    if (!src) return fail(outOfMemory ? LP_ERR_MEMORY : LP_ERR_IO, err.c_str());
+ #endif
+     lp_status s = openSource(ctx, std::move(src), password, out);
+ #ifndef _WIN32
+diff --git a/core/io/byte_source.cpp b/core/io/byte_source.cpp
+index 0dc7b29..58b1a40 100644
+--- a/core/io/byte_source.cpp
++++ b/core/io/byte_source.cpp
+@@ -11,10 +11,15 @@
+ #endif
+ #include <windows.h>
+ #else
++#include <algorithm>
++#include <cerrno>
+ #include <fcntl.h>
++#include <mutex>
++#include <new>
+ #include <sys/mman.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#include <vector>
+ #endif
+ 
+ namespace lamina {
+@@ -72,11 +77,133 @@ private:
+     size_t n_;
+ };
+ #else
++#if defined(__linux__)
++// A contiguous window of address space reserved once (virtual only: PROT_NONE and no reserve, so it
++// costs no memory) and kept for the lifetime of the process. File mappings go inside it with MAP_FIXED,
++// so a 32-bit process whose address space has fragmented can still map a large PDF. Mapping a file
++// replaces its pages in the window; unmapping puts inaccessible anonymous pages back, keeping the
++// window reserved. When the window is missing, full or the file does not fit, callers fall back to a
++// plain mmap.
++struct MappingArena {
++    uint8_t* base = nullptr;
++    size_t size = 0;
++    size_t page = 0;
++    struct Block {
++        size_t off, len;
++    };
++    std::vector<Block> used;
++    std::mutex mu;
++};
++
++MappingArena* mappingArena() {
++    static std::once_flag once;
++    static MappingArena* arena = nullptr;
++    std::call_once(once, [] {
++        const long ps = sysconf(_SC_PAGESIZE);
++        if (ps <= 0) return;
++        const size_t page = size_t(ps);
++        // Largest window that fits: a 32-bit Android process already carries large reservations from the
++        // runtime (ART's main space alone can hold a gigabyte), so try sizes down from 1 GiB. A window
++        // of at least 376 MiB still holds a 373 MiB PDF whole; smaller PDFs are covered by any window.
++        for (size_t mib = 1024; mib >= 64; mib -= 8) {
++            size_t bytes = (mib << 20);
++            bytes -= bytes % page;
++            if (bytes < page) break;
++            void* p = mmap(nullptr, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++            if (p == MAP_FAILED) continue;
++            auto* a = new (std::nothrow) MappingArena;
++            if (!a) {
++                munmap(p, bytes);
++                return;
++            }
++            a->base = static_cast<uint8_t*>(p);
++            a->size = bytes;
++            a->page = page;
++            arena = a;
++            return;
++        }
++    });
++    return arena;
++}
++
++// Maps 'n' bytes of 'fd' inside the reserved window. Returns the mapping and its aligned length, or
++// nullptr when the window is missing, full or cannot hold it.
++void* mapInArena(int fd, size_t n, size_t& mapLen, size_t& arenaOff) {
++    MappingArena* a = mappingArena();
++    if (!a || n > a->size) return nullptr;
++    if (n > SIZE_MAX - (a->page - 1)) return nullptr;
++    const size_t len = (n + a->page - 1) & ~(a->page - 1);
++    if (len == 0) return nullptr;
++    size_t off = 0;
++    {
++        std::lock_guard<std::mutex> g(a->mu);
++        size_t cur = 0;
++        for (const auto& b : a->used) {
++            if (b.off >= cur && b.off - cur >= len) break;
++            if (b.off + b.len > cur) cur = b.off + b.len;
++        }
++        if (cur > a->size || a->size - cur < len) return nullptr;
++        off = cur;
++        a->used.push_back({off, len});
++        std::sort(a->used.begin(), a->used.end(),
++                  [](const MappingArena::Block& x, const MappingArena::Block& y) { return x.off < y.off; });
++    }
++    void* m = mmap(a->base + off, len, PROT_READ, MAP_PRIVATE | MAP_FIXED, fd, 0);
++    if (m == MAP_FAILED) {
++        std::lock_guard<std::mutex> g(a->mu);
++        for (auto it = a->used.begin(); it != a->used.end(); ++it)
++            if (it->off == off && it->len == len) {
++                a->used.erase(it);
++                break;
++            }
++        return nullptr;
++    }
++    mapLen = len;
++    arenaOff = off;
++    return m;
++}
++
++void unmapFromArena(const uint8_t* p, size_t len) {
++    MappingArena* a = mappingArena();
++    if (!a) {
++        munmap(const_cast<uint8_t*>(p), len);
++        return;
++    }
++    const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
++    const uintptr_t base = reinterpret_cast<uintptr_t>(a->base);
++    if (addr < base || addr - base > a->size) {
++        munmap(const_cast<uint8_t*>(p), len);
++        return;
++    }
++    const size_t off = size_t(addr - base);
++    // Put inaccessible anonymous pages back in place of the file pages: the window stays reserved.
++    if (mmap(const_cast<uint8_t*>(p), len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0) ==
++        MAP_FAILED)
++        munmap(const_cast<uint8_t*>(p), len);
++    std::lock_guard<std::mutex> g(a->mu);
++    for (auto it = a->used.begin(); it != a->used.end(); ++it)
++        if (it->off == off && it->len == len) {
++            a->used.erase(it);
++            break;
++        }
++}
++#endif
++
+ class MappedFile final : public ByteSource {
+ public:
+-    MappedFile(const uint8_t* d, size_t n, int fd = -1) : d_(d), n_(n), fd_(fd) {}
++    MappedFile(const uint8_t* d, size_t n, int fd = -1, bool inArena = false, size_t mapLen = 0)
++        : d_(d), n_(n), fd_(fd), inArena_(inArena), mapLen_(mapLen) {}
+     ~MappedFile() override {
++#if defined(__linux__)
++        if (d_ && d_ != kEmpty) {
++            if (inArena_)
++                unmapFromArena(d_, mapLen_);
++            else
++                munmap(const_cast<uint8_t*>(d_), n_);
++        }
++#else
+         if (d_ && d_ != kEmpty) munmap(const_cast<uint8_t*>(d_), n_);
++#endif
+         if (fd_ >= 0) ::close(fd_);
+     }
+     const uint8_t* data() const override { return d_; }
+@@ -101,6 +228,8 @@ private:
+     const uint8_t* d_;
+     size_t n_;
+     int fd_;
++    bool inArena_;
++    size_t mapLen_;
+ };
+ #endif
+ 
+@@ -116,7 +245,8 @@ std::unique_ptr<ByteSource> adoptMemory(std::unique_ptr<uint8_t[]> data, size_t
+ }
+ 
+ #ifdef _WIN32
+-std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
++std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err, bool* outOfMemory) {
++    if (outOfMemory) *outOfMemory = false;
+     HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_ATTRIBUTE_NORMAL, nullptr);
+     if (f == INVALID_HANDLE_VALUE) {
+@@ -141,27 +271,45 @@ std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
+         CloseHandle(m);
+         CloseHandle(f);
+         err = "cannot map file";
++        if (outOfMemory) *outOfMemory = true;
+         return nullptr;
+     }
+     return std::make_unique<MappedFile>(f, m, static_cast<const uint8_t*>(v), size_t(sz.QuadPart));
+ }
+ 
+-std::unique_ptr<ByteSource> mapFd(int, std::string& err) {
++std::unique_ptr<ByteSource> mapFd(int, std::string& err, bool* outOfMemory) {
++    if (outOfMemory) *outOfMemory = false;
+     err = "file descriptors are not supported on this platform";
+     return nullptr;
+ }
+ #else
+-std::unique_ptr<ByteSource> mapFd(int fd, std::string& err) {
++std::unique_ptr<ByteSource> mapFd(int fd, std::string& err, bool* outOfMemory) {
++    if (outOfMemory) *outOfMemory = false;
+     struct stat st {};
+     if (fd < 0 || fstat(fd, &st) != 0 || st.st_size < 0) {
+         err = "cannot read file size";
+         return nullptr;
+     }
++    if (uintmax_t(st.st_size) > uintmax_t(SIZE_MAX)) {
++        err = "file too large to map";
++        if (outOfMemory) *outOfMemory = true;
++        return nullptr;
++    }
+     size_t n = size_t(st.st_size);
+     if (n == 0) return std::make_unique<MappedFile>(kEmpty, 0);
++#if defined(__linux__)
++    {
++        size_t mapLen = 0, arenaOff = 0;
++        if (void* m = mapInArena(fd, n, mapLen, arenaOff))
++            return std::make_unique<MappedFile>(static_cast<const uint8_t*>(m), n, -1, true, mapLen);
++    }
++#endif
++    errno = 0;
+     void* m = mmap(nullptr, n, PROT_READ, MAP_PRIVATE, fd, 0);
+     if (m == MAP_FAILED) {
++        const int e = errno;
+         err = "cannot map file";
++        if (outOfMemory && (e == ENOMEM || e == EAGAIN)) *outOfMemory = true;
+         return nullptr;
+     }
+ #ifdef __APPLE__
+@@ -171,13 +319,14 @@ std::unique_ptr<ByteSource> mapFd(int fd, std::string& err) {
+ #endif
+ }
+ 
+-std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err) {
++std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err, bool* outOfMemory) {
++    if (outOfMemory) *outOfMemory = false;
+     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+     if (fd < 0) {
+         err = "cannot open file";
+         return nullptr;
+     }
+-    auto s = mapFd(fd, err);
++    auto s = mapFd(fd, err, outOfMemory);
+     ::close(fd);  // the mapping keeps the file referenced
+     return s;
+ }
+diff --git a/core/io/byte_source.h b/core/io/byte_source.h
+index 95e306e..961af93 100644
+--- a/core/io/byte_source.h
++++ b/core/io/byte_source.h
+@@ -23,13 +23,14 @@ public:
+     }
+ };
+ 
+-// Memory-maps a file read-only. Returns null and sets 'err' on failure.
+-std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err);
++// Memory-maps a file read-only. Returns null and sets 'err' on failure. When 'outOfMemory' is given it
++// is set to true if the file could not be mapped for lack of memory or address space (not an I/O error).
++std::unique_ptr<ByteSource> mapFile(const std::string& path, std::string& err, bool* outOfMemory = nullptr);
+ 
+ // Memory-maps an open file descriptor read-only (POSIX). The descriptor stays the caller's: the mapping keeps
+ // the file referenced, so it may be closed after this call. Returns null and sets 'err' on failure, and
+-// always on Windows.
+-std::unique_ptr<ByteSource> mapFd(int fd, std::string& err);
++// always on Windows. 'outOfMemory' as in mapFile.
++std::unique_ptr<ByteSource> mapFd(int fd, std::string& err, bool* outOfMemory = nullptr);
+ 
+ // Wraps caller-owned memory, which must outlive the source.
+ std::unique_ptr<ByteSource> borrowMemory(const uint8_t* data, size_t size);

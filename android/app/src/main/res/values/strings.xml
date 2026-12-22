@@ -13,6 +13,7 @@
     <string name="home_hint">Open a PDF to start reading.</string>
     <string name="overlay">Overlay</string>
     <string name="open_failed">This file can\'t be opened.</string>
+    <string name="open_too_large">This file is too large to open on this device.</string>
     <string name="password_title">This document is protected. Enter its password.</string>
     <string name="password_hint">Password</string>
     <string name="password_wrong">Wrong password. Try again.</string>

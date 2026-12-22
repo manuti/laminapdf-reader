@@ -10,6 +10,7 @@
 # 5. jpx-android-threads.patch: two OpenJPEG workers per image on 4+ core Android devices.
 # 6. contents-parallel-inflate.patch: inflate 4 MiB+ content streams on up to 3 workers.
 # 7. cancel-opposite-edges.patch: cancel bit-identical opposite edges in dense fills.
+# 8. mmap-arena.patch: reserved virtual-address window for file mappings and LP_ERR_MEMORY on map failure.
 set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -20,7 +21,8 @@ $root/patches/laminapdf-engine-ps-nested-ifelse.patch \
 $root/patches/laminapdf-engine-armv7-neon.patch \
 $root/patches/laminapdf-engine-jpx-android-threads.patch \
 $root/patches/laminapdf-engine-contents-parallel-inflate.patch \
-$root/patches/laminapdf-engine-cancel-opposite-edges.patch"
+$root/patches/laminapdf-engine-cancel-opposite-edges.patch \
+$root/patches/laminapdf-engine-mmap-arena.patch"
 
 # Clean checkout: apply each patch in order (first run after cloning).
 if git -C "$sub" diff --quiet --ignore-submodules -- . &&
