@@ -5,40 +5,21 @@ A fast PDF reader for Android, iOS, iPadOS, macOS, Windows and Linux, built on t
 
 **Status:** early development, no stable release yet. The Android app is functional and under active
 testing (API 27+, `arm64-v8a` and `armeabi-v7a`), currently verified on a SHIELD Tablet K1 (Android 8.1,
-Tegra K1, 2 GB RAM). Other platform shells are not in the tree yet.
-
-Current Android reader capabilities:
-
-- Tiled CPU rendering through the GLES 3 backend, with adaptive tile upload, a provisional layer while
-  zooming, one-pixel tile bleed and directional page prefetch.
-- Large documents open without blocking: the page tree is indexed in the background, with a non-blocking
-  progress indicator, and page loads and tile renders are cancellable.
-- Rendering placeholder with page-load progress while the first tiles arrive.
-- Disk tile cache for near-instant reopen of already rendered views, keyed by the engine source hash so
-  tiles from another rasterizer build are never reused.
-- Library home with recently opened documents (covers rendered by the engine, coalesced per document with
-  a timeout and placeholder, relative time and saved progress), long-press removal and one-tap reopen at
-  the remembered position.
-- Search across the document with case / whole-word / diacritics options, incremental results, snippets,
-  on-page highlighting of every match on the page and next/previous navigation.
-- Contents sheet with page thumbnails, go-to-page dialog with page labels, bookmarks per document
-  (page, point and zoom) and remembered reading position/zoom per document.
-- Paged reading (single page, or two-page spread in landscape), immersive reading chrome with a floating
-  bar (zoom, fit, progress, bookmark, night mode), continuous scrolling, PDF night mode (shader
-  inversion) and per-document dimming, and light/dark system themes.
-- General settings (always reachable) for e-paper mode (off by default), refresh, text darkness, page
-  mode, page number, night mode and the diagnostics overlay (off by default).
-- Password-protected PDFs with a retrying password dialog; Android system font fallback for
-  non-embedded PDF fonts.
+Tegra K1, 2 GB RAM). The Apple shell is in the tree; Windows and Linux shells are added as they land.
 
 ## Repository layout
 
 | Directory | Contents |
 |---|---|
 | `core/` | Shared C++ application core: documents, view state, settings, search and annotation models, AI assistant, MCP server |
-| `canvas/` | Shared document canvas: layout, scheduler, tile pipeline, gestures and drawing |
+| `canvas/` | Shared document canvas: layout, tile scheduling, gestures and drawing |
+| `hal/` | Hardware detection and per-device tuning profiles |
+| `modules/` | Optional integrations loaded at run time when the device supports them |
+| `apple/` | iOS, iPadOS and macOS app (SwiftUI) |
 | `android/` | Android app (Kotlin, Jetpack Compose) and JNI bridge |
-| `external/laminapdf/` | The LaminaPDF engine (git submodule, 0.5.0) |
+| `windows/`, `linux/` | Windows and Linux apps as they land |
+| `design/`, `l10n/` | Theme resources and source strings |
+| `external/laminapdf/` | The LaminaPDF engine (git submodule, 0.6.0, `bd6245a`) |
 | `patches/` | Local engine patches applied to the submodule until they land upstream |
 | `scripts/` | Maintenance scripts (engine patch application) |
 | `testdata/`, `tests/`, `tools/` | Test PDFs and screenshots, tests and development tools |
@@ -51,14 +32,24 @@ Directories appear as their first code lands.
 git clone --recurse-submodules https://github.com/SecureCMD/laminapdf-reader.git
 ```
 
+## SHIELD port (branch `local/shield-port`)
+
+The fork carries a small SHIELD deltas set on top of upstream `develop` (see `HANDOFF.md`):
+
+- `minSdk 27`, `armeabi-v7a` alongside `arm64-v8a`, with NEON flags for the 32-bit ABI.
+- App label `Laminapdf-reader`; `applicationId` is the upstream store identity
+  `com.securecmd.laminapdf.reader`.
+- Android system-font fallback when the bundled Liberation substitutes are missing.
+- Password dialog for encrypted documents, loading placeholder with page-load progress before the first
+  tile, and disk page cache keyed by the engine source hash.
+
 ## Applying the local engine patches
 
-The reader carries local patches against the LaminaPDF 0.5.0 submodule (proposed upstream as
+The reader carries local patches against the LaminaPDF 0.6.0 submodule (proposed upstream as
 SecureCMD/laminapdf PRs):
 
 - `laminapdf-engine-font-fallback.patch`: Android system font fallback for non-embedded fonts.
 - `laminapdf-engine-segments-progress.patch`: 2-point stroke fast path and page-load progress callback.
-- `laminapdf-engine-ps-nested-ifelse.patch`: terminate nested PostScript Type 4 if/ifelse procedures.
 - `laminapdf-engine-armv7-neon.patch`: rasterizer NEON kernels (blend4, opaque blends, prefix16) on
   ARMv7, bit-exact.
 - `laminapdf-engine-jpx-android-threads.patch`: two OpenJPEG workers per image on 4+ core Android.
@@ -66,11 +57,14 @@ SecureCMD/laminapdf PRs):
 - `laminapdf-engine-cancel-opposite-edges.patch`: cancel bit-identical opposite edges in dense fills
   (includes BoquitaPDF MIT attribution).
 
-`laminapdf-engine-glyph-coverage-cache.patch` is kept out of the applied stack: it caused text corruption
-on real PDFs (issue #14 in the reader fork). A redesigned version with an exact matrix/origin key and a
-differential test against the direct glyph path is kept in `patches/` for review.
+`laminapdf-engine-ps-nested-ifelse.patch` was retired: the engine 0.6.0 already relocates the jumps of
+nested procedures (`append` in `core/function/function.cpp`).
 
-Apply them once after cloning or updating the submodule (the script is idempotent):
+`laminapdf-engine-glyph-coverage-cache.patch` is kept out of the applied stack: the 0.5.0 version caused
+text corruption on real PDFs (issue #14 in the reader fork). A redesigned version (exact matrix/origin
+key) is kept in `patches/` for review and has to be adapted to 0.6.0 (issue #11 of the tracker).
+
+Apply the stack once after cloning or updating the submodule (the script is idempotent):
 
 ```sh
 sh scripts/apply-engine-patch.sh
@@ -105,7 +99,20 @@ optimised, so that performance can be measured on them. Install it with:
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Other platform apps are added as they land.
+## Building the iOS and iPadOS app
+
+Requires Xcode, CMake, Ninja and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
+
+```sh
+tools/apple/build-xcframework.sh          # engine, core and canvas for devices and the simulator
+cd apple
+xcodegen generate
+xcodebuild -project LaminaReader.xcodeproj -scheme LaminaReader \
+  -destination 'generic/platform=iOS Simulator' build
+```
+
+The project does not sign: set your own team and profile to run on a device. Other platform apps are added
+as they land.
 
 ## Licence
 
