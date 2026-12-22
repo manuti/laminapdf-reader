@@ -5,10 +5,29 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+import java.security.MessageDigest
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.compose)
 }
+
+// Hash of the pinned engine sources (with local patches applied): part of the disk tile cache key, so a
+// build with a different rasterizer never reads tiles left by an earlier one.
+val engineRoot = rootProject.projectDir.parentFile.resolve("external/laminapdf")
+val engineDigest = MessageDigest.getInstance("SHA-256").also { md ->
+    val files = listOf("core", "capi", "include").flatMap { dir ->
+        engineRoot.resolve(dir).walkTopDown()
+            .filter { it.isFile && it.extension in setOf("c", "cc", "cpp", "h", "in") }
+            .toList()
+    }.plus(engineRoot.resolve("CMakeLists.txt")).sortedBy { it.relativeTo(engineRoot).path }
+    for (file in files) {
+        md.update(file.relativeTo(engineRoot).path.toByteArray())
+        md.update(0)
+        md.update(file.readBytes())
+    }
+}
+val engineHash = engineDigest.digest().take(8).joinToString("") { "%02x".format(it) }
 
 android {
     namespace = "com.laminapdf.reader"
@@ -23,6 +42,7 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.0.1"
+        buildConfigField("String", "ENGINE_HASH", "\"$engineHash\"")
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         externalNativeBuild {
             cmake {
@@ -68,4 +88,5 @@ dependencies {
     implementation(libs.compose.foundation)
     implementation(libs.compose.material3)
     implementation(libs.activity.compose)
+    testImplementation("junit:junit:4.13.2")
 }

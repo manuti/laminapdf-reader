@@ -14,9 +14,11 @@ Current Android reader capabilities:
 - Large documents open without blocking: the page tree is indexed in the background, with a non-blocking
   progress indicator, and page loads and tile renders are cancellable.
 - Rendering placeholder with page-load progress while the first tiles arrive.
-- Disk tile cache for near-instant reopen of already rendered views.
-- Library home with recently opened documents (covers rendered with the platform PdfRenderer, relative
-  time and saved progress), long-press removal and one-tap reopen at the remembered position.
+- Disk tile cache for near-instant reopen of already rendered views, keyed by the engine source hash so
+  tiles from another rasterizer build are never reused.
+- Library home with recently opened documents (covers rendered by the engine, coalesced per document with
+  a timeout and placeholder, relative time and saved progress), long-press removal and one-tap reopen at
+  the remembered position.
 - Search across the document with case / whole-word / diacritics options, incremental results, snippets,
   on-page highlighting of every match on the page and next/previous navigation.
 - Contents sheet with page thumbnails, go-to-page dialog with page labels, bookmarks per document
@@ -63,8 +65,10 @@ SecureCMD/laminapdf PRs):
 - `laminapdf-engine-contents-parallel-inflate.patch`: parallel inflate for 4 MiB+ Flate content streams.
 - `laminapdf-engine-cancel-opposite-edges.patch`: cancel bit-identical opposite edges in dense fills
   (includes BoquitaPDF MIT attribution).
-- `laminapdf-engine-glyph-coverage-cache.patch`: bounded per-font glyph coverage cache trimmed by
-  `lp_context_trim`.
+
+`laminapdf-engine-glyph-coverage-cache.patch` is kept out of the applied stack: it caused text corruption
+on real PDFs (issue #14 in the reader fork). A redesigned version with an exact matrix/origin key and a
+differential test against the direct glyph path is kept in `patches/` for review.
 
 Apply them once after cloning or updating the submodule (the script is idempotent):
 

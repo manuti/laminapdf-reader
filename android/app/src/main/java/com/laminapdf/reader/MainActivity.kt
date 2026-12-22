@@ -83,6 +83,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.viewinterop.AndroidView
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -202,7 +203,7 @@ private fun Viewer(uri: Uri, settings: ReaderSettings, recents: RecentsStore, on
         // cold first tile 256/384/512 = 400-447 / 411-436 / 390-444 ms; tiles 37 / 21 / 13; total render
         // ~1.9 / 1.9 / 1.8 s; warm reopen first tile 176 ms with 512 and 256 alike. 512 confirmed; the
         // parameter stays exposed for e-paper or devices where a smaller tile pays off.
-        NativeCanvas(density, tileCacheBytes(context), pageCacheBytes(context), File(context.cacheDir, "tiles").absolutePath,
+        NativeCanvas(density, tileCacheBytes(context), pageCacheBytes(context), tileCacheDir(context).absolutePath,
             0, 0).also { it.setTapMenu(true) }  // a centre tap shows or hides the reading chrome
     }
     var status by remember { mutableStateOf<Int?>(null) }
@@ -221,6 +222,8 @@ private fun Viewer(uri: Uri, settings: ReaderSettings, recents: RecentsStore, on
     val title = remember(uri) { displayName(context, uri) }
     val epaper = settings.epaper
     // Contents: the outline, read once the document is open, and the section being read while it shows.
+    var recordedFingerprint by remember { mutableStateOf("") }
+    var recordedPageCount by remember { mutableIntStateOf(0) }
     var outline by remember { mutableStateOf(Outline.EMPTY) }
     val tree = remember(outline) { OutlineTree(outline.items) }
     var contents by remember { mutableStateOf(false) }
@@ -345,27 +348,40 @@ private fun Viewer(uri: Uri, settings: ReaderSettings, recents: RecentsStore, on
         }
         outline = withContext(Dispatchers.IO) { canvas.outline() }
     }
-    // Remember the document in the library once it is open and its page tree is final: cover + progress.
-    LaunchedEffect(status, fingerprint, pageCount, pagesIndexed) {
-        if (status != NativeCanvas.STATUS_OK || fingerprint.isEmpty() || pageCount <= 0 || pagesIndexed < pageCount) {
-            return@LaunchedEffect
-        }
+    // Remember the document in the library as soon as it is open, without waiting for the page tree index.
+    LaunchedEffect(status, fingerprint, pageCount, uri) {
+        if (status != NativeCanvas.STATUS_OK || fingerprint.isEmpty() || pageCount <= 0) return@LaunchedEffect
         // A URI whose read grant cannot be persisted would be a dead entry after a restart: only file
         // URIs (debug documents) and persisted grants go into the library.
         val recentable = uri.scheme == "file" ||
             context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
         if (!recentable) return@LaunchedEffect
-        withContext(Dispatchers.IO) { Covers.render(context, uri, fingerprint) }
-        recents.record(
-            Recent(
-                fingerprint = fingerprint,
-                uri = uri.toString(),
-                name = title,
-                pageCount = pageCount,
-                lastOpened = System.currentTimeMillis(),
-                coverPath = Covers.path(context, fingerprint).absolutePath,
-            ),
-        )
+        if (recordedFingerprint != fingerprint || recordedPageCount != pageCount) {
+            recordedFingerprint = fingerprint
+            recordedPageCount = pageCount
+            recents.record(
+                Recent(
+                    fingerprint = fingerprint,
+                    uri = uri.toString(),
+                    name = title,
+                    pageCount = pageCount,
+                    lastOpened = System.currentTimeMillis(),
+                    coverPath = Covers.path(context, fingerprint).absolutePath,
+                ),
+            )
+        }
+    }
+    // The cover is rendered once the first tile is on screen, so it does not decode page 0 a second time
+    // while the page itself is still loading. Covers coalesces per fingerprint, times out and runs the
+    // blocking native call off this coroutine (a failed or late cover never holds back the recent entry).
+    LaunchedEffect(status, fingerprint, contentShown, uri) {
+        if (status != NativeCanvas.STATUS_OK || fingerprint.isEmpty() || !contentShown) return@LaunchedEffect
+        val recentable = uri.scheme == "file" ||
+            context.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission }
+        if (!recentable) return@LaunchedEffect
+        withContext(NonCancellable + Dispatchers.IO) {
+            Covers.render(context.applicationContext, uri, fingerprint)
+        }
     }
     // Remember the view a moment after the page changes.
     LaunchedEffect(page, fingerprint, pagesIndexed) {
@@ -1114,6 +1130,19 @@ internal fun openDescriptor(context: android.content.Context, uri: Uri): ParcelF
         android.util.Log.w("LaminaReader", "cannot open $uri", e)
         null
     }
+
+/** Disk tile cache keyed by the engine source hash so tiles from another rasterizer build are never reused. */
+private fun tileCacheDir(context: android.content.Context): File {
+    val root = File(context.cacheDir, "tiles")
+    val current = File(root, BuildConfig.ENGINE_HASH)
+    current.mkdirs()
+    if (root.listFiles()?.any { it.name != current.name } == true) {
+        Thread {
+            root.listFiles()?.forEach { if (it.name != current.name) it.deleteRecursively() }
+        }.apply { isDaemon = true }.start()
+    }
+    return current
+}
 
 /** GPU memory for tiles: smaller on 4 GB devices, to stay within the app's memory ceiling there. */
 private fun tileCacheBytes(context: android.content.Context): Long {

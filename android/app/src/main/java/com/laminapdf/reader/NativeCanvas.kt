@@ -258,6 +258,11 @@ class NativeCanvas(
         @JvmStatic private external fun nativeOutlineInts(outline: Long): IntArray
         @JvmStatic private external fun nativeOutlineYs(outline: Long): FloatArray
 
+        /** [width, height, ARGB pixels...] of page 0 rendered maxWidth px wide with a private engine
+         *  context; empty on failure. Off the main thread. */
+        fun coverThumbnail(fd: Int, maxWidth: Int): IntArray = nativeCoverThumbnail(fd, maxWidth)
+        @JvmStatic private external fun nativeCoverThumbnail(fd: Int, maxWidth: Int): IntArray
+
         internal fun closeOutline(outline: Long) = nativeOutlineClose(outline)
 
         /** Loads the native library (done by the first use of this class). */

@@ -414,6 +414,68 @@ JNIEXPORT jstring JNICALL Java_com_laminapdf_reader_NativeCanvas_nativePageLabel
 }
 
 // [width, height, pixels...] with ARGB pixels; empty on failure.
+// Renders page 0 of an fd with a private engine context: the platform PdfRenderer aborts the process on
+// pages whose Flate streams expand past its budget (GECE planos), while our engine renders them safely.
+JNIEXPORT jintArray JNICALL Java_com_laminapdf_reader_NativeCanvas_nativeCoverThumbnail(JNIEnv* env, jclass,
+                                                                                       jint fd, jint maxWidth) {
+    jintArray empty = env->NewIntArray(0);
+    if (fd < 0 || maxWidth <= 0) return empty;
+    lp_context_options co;
+    lp_context_options_init(&co);
+#ifdef __ANDROID__
+    co.font_dir = "/system/fonts";
+#endif
+    co.cache_budget = size_t(64) << 20;
+    lp_context* ctx = nullptr;
+    if (lp_context_create(&co, &ctx) != LP_OK || !ctx) return empty;
+    lp_document* doc = nullptr;
+    if (lp_document_open_fd(ctx, fd, nullptr, &doc) != LP_OK || !doc) {
+        lp_context_destroy(ctx);
+        return empty;
+    }
+    lp_page_box box;
+    lp_page_box_init(&box);
+    const bool validBox = lp_document_page_box(doc, 0, &box) == LP_OK && box.x1 > box.x0 && box.y1 > box.y0 &&
+                          box.x1 - box.x0 < 1e6 && box.y1 - box.y0 < 1e6;
+    const int w = std::clamp(int(maxWidth), 8, 512);
+    const int h = validBox ? lp_fit_height(&box, w) : 0;
+    if (validBox && h > 0 && h <= 2048) {
+        lp_load_options lo;
+        lp_load_options_init(&lo);
+        lo.annotations = LP_ANNOTS_NONE;
+        lo.text = 0;
+        lp_page* page = nullptr;
+        if (lp_page_load(doc, 0, &lo, &page) == LP_OK && page) {
+            std::vector<uint32_t> px(size_t(w) * size_t(h));
+            lp_render_params rp;
+            lp_render_params_init(&rp);
+            lp_fit_matrix(&box, w, 1.0, rp.matrix);
+            rp.background = 0xFFFFFFFFu;
+            rp.threads = 1;
+            lp_bitmap bm{px.data(), w, h, size_t(w) * 4, LP_PIXEL_NATIVE};
+            if (lp_page_render(page, &rp, &bm) == LP_OK) {
+                std::vector<jint> out(px.size() + 2);
+                out[0] = w;
+                out[1] = h;
+                for (size_t i = 0; i < px.size(); ++i) {
+                    const uint32_t v = px[i];
+                    const uint32_t r = v & 0xFFu, g = (v >> 8) & 0xFFu, b = (v >> 16) & 0xFFu, a = (v >> 24) & 0xFFu;
+                    out[2 + i] = jint((a << 24) | (r << 16) | (g << 8) | b);
+                }
+                jintArray arr = env->NewIntArray(jsize(out.size()));
+                if (arr) {
+                    env->SetIntArrayRegion(arr, 0, jsize(out.size()), out.data());
+                    empty = arr;
+                }
+            }
+            lp_page_close(page);
+        }
+    }
+    lp_document_close(doc);
+    lp_context_destroy(ctx);
+    return empty;
+}
+
 JNIEXPORT jintArray JNICALL Java_com_laminapdf_reader_NativeCanvas_nativeThumbnail(JNIEnv* env, jobject, jlong h,
                                                                                    jint page, jint maxWidth) {
     int w = 0, hh = 0;
